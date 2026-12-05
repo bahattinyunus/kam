@@ -453,6 +453,33 @@ extern "C" int kam_hotpatch_entry(const uint8_t* frame, size_t len) noexcept {
           </div>
           <div class="schedules-list" id="schedules-list"></div>
         </div>
+
+        <div class="hud-section">
+          <div class="jit-header-row">
+            <h3 class="hud-section-title" style="margin:0;">Otonom İş Akışları (DAG)</h3>
+            <button type="button" class="mini-copy-btn" onclick="loadWorkflows()">Yenile</button>
+          </div>
+          <div class="workflows-list" id="workflows-list"></div>
+        </div>
+
+        <div class="hud-section">
+          <div class="jit-header-row">
+            <h3 class="hud-section-title" style="margin:0;">Sistem Sağlık Doktoru</h3>
+            <button type="button" id="btn-run-doctor" class="mini-copy-btn" onclick="runSystemDoctor()">Teşhis Et</button>
+          </div>
+          <div class="doctor-panel" id="doctor-panel">
+            <div class="empty-subtle">Tüm çekirdek, güvenlik ve bellek sağlığını taramak için &ldquo;Teşhis Et&rdquo;e tıklayın.</div>
+          </div>
+        </div>
+
+        <div class="hud-section">
+          <div class="jit-header-row">
+            <h3 class="hud-section-title" style="margin:0;">Denetim İzi (Audit)</h3>
+            <button type="button" class="mini-copy-btn" onclick="loadAuditLog()">Yenile</button>
+          </div>
+          <div class="audit-stats-row" id="audit-stats-row"></div>
+          <div class="audit-list" id="audit-list"></div>
+        </div>
       </div>
     </div>
   </aside>

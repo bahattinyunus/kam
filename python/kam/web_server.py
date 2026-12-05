@@ -39,6 +39,8 @@ from .covert_fso_comm import FsoLinkParameters, CovertFsoLaserTransceiver
 from .radiation_ecc_scrubber import RadiationHardenedMemoryScrubber
 from .differential_game_evasion import MissileEngagementState, DifferentialGameMissileEvasion
 from .autonomous_agent import Win32ComputerUseController
+from .workflow_engine import KamWorkflowEngine
+from .audit_engine import KamAuditEngine, KamSystemDoctor
 
 
 MAX_POST_BODY_BYTES = 10 * 1024 * 1024  # 10 MB safety limit
@@ -549,11 +551,42 @@ class KamWebHandler(SimpleHTTPRequestHandler):
     session_store = None
     uploads_dir = _DEFAULT_UPLOADS_DIR
     memory_file = _DEFAULT_MEMORY_FILE
+    workflow_engine = None
+    audit_engine = None
     _fallback_scheduler = None
     _init_lock = threading.Lock()
     _memory_lock = threading.RLock()
     _schedule_lock = threading.RLock()
     _host_stats = _HostStatsCache()
+
+    @classmethod
+    def _get_audit_engine(cls) -> KamAuditEngine:
+        with cls._init_lock:
+            if cls.audit_engine is None:
+                cls.audit_engine = KamAuditEngine()
+            return cls.audit_engine
+
+    @classmethod
+    def _get_workflow_engine(cls) -> KamWorkflowEngine:
+        with cls._init_lock:
+            if cls.workflow_engine is None:
+                audit = cls._get_audit_engine()
+                cls.workflow_engine = KamWorkflowEngine(
+                    tool_executor=lambda name, args: cls.llm_client.agent.execute_tool(name, args),
+                    audit_callback=lambda ev: audit.record(
+                        category=ev.get("category", "workflow"),
+                        action=ev.get("action", "workflow"),
+                        status=ev.get("status", "completed"),
+                        duration_ms=ev.get("duration_ms", 0.0),
+                        details=ev.get("details", {}),
+                        source="workflow-engine",
+                    ),
+                )
+            elif cls.llm_client is not None:
+                cls.workflow_engine.set_tool_executor(
+                    lambda name, args: cls.llm_client.agent.execute_tool(name, args)
+                )
+            return cls.workflow_engine
 
     def __init__(self, *args, **kwargs):
         with KamWebHandler._init_lock:
@@ -909,8 +942,40 @@ class KamWebHandler(SimpleHTTPRequestHandler):
             return
 
         elif route == "/api/workflows":
+            wf_engine = self._get_workflow_engine()
             self._send_json({
                 "workflows": list(BUILTIN_WORKFLOWS.values()),
+                "dag_workflows": wf_engine.list_workflows(),
+                "run_history": wf_engine.get_run_history(limit=20),
+            })
+            return
+
+        elif route == "/api/doctor":
+            qs = parse_qs(urlsplit(self.path).query)
+            skip_ollama = qs.get("skip_ollama", ["0"])[0] in ("1", "true", "yes")
+            report = KamSystemDoctor.run_diagnostics(
+                knowledge_engine=getattr(KamWebHandler.llm_client, "knowledge", None),
+                scheduler=self._get_scheduler(),
+                workflow_engine=self._get_workflow_engine(),
+                audit_engine=self._get_audit_engine(),
+                ollama_url=getattr(KamWebHandler.llm_client, "ollama_url", "http://127.0.0.1:11434"),
+                check_ollama=not skip_ollama,
+            )
+            self._send_json(report)
+            return
+
+        elif route == "/api/audit_log":
+            qs = parse_qs(urlsplit(self.path).query)
+            try:
+                limit = int(qs.get("limit", ["50"])[0])
+            except (ValueError, TypeError):
+                limit = 50
+            category = qs.get("category", [None])[0]
+            status_f = qs.get("status", [None])[0]
+            audit = self._get_audit_engine()
+            self._send_json({
+                "events": audit.list_events(limit=limit, category=category, status=status_f),
+                "stats": audit.get_stats(),
             })
             return
 
@@ -1090,6 +1155,27 @@ class KamWebHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": "Schedule not found"}, status=404)
                 return
             self._send_json({"status": "ok", "deleted_id": sched_id})
+            return
+
+        if route.startswith("/api/workflows/"):
+            wf_id = route[len("/api/workflows/"):].strip("/")
+            if not _SESSION_ID_RE.match(wf_id):
+                self._send_json({"error": "Invalid workflow id"}, status=400)
+                return
+            try:
+                deleted = self._get_workflow_engine().delete_workflow(wf_id)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+            if not deleted:
+                self._send_json({"error": "Workflow not found"}, status=404)
+                return
+            self._send_json({"status": "ok", "deleted_id": wf_id})
+            return
+
+        if route == "/api/audit_log":
+            removed = self._get_audit_engine().clear()
+            self._send_json({"status": "ok", "cleared_events": removed})
             return
 
         self._send_json({"error": "Not Found"}, status=404)
@@ -1332,19 +1418,79 @@ class KamWebHandler(SimpleHTTPRequestHandler):
             return
 
         elif route == "/api/workflows":
+            # 1) Yeni özel DAG iş akışı oluşturma (name + steps verilmişse)
+            if "name" in body and "steps" in body:
+                try:
+                    created = self._get_workflow_engine().create_workflow(
+                        name=body.get("name", ""),
+                        steps=body.get("steps", []),
+                        description=body.get("description", ""),
+                        category=body.get("category", "custom"),
+                        workflow_id=body.get("id"),
+                    )
+                    self._send_json({"status": "ok", "workflow": created}, status=201)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            # 2) Mevcut iş akışını çalıştırma (BUILTIN_WORKFLOWS veya DAG Workflow)
             wf_id = body.get("workflow") or body.get("workflow_id") or body.get("id")
             if not isinstance(wf_id, str) or not wf_id.strip():
                 self._send_json({"error": "'workflow' must be a non-empty string"}, status=400)
                 return
             wf_id = wf_id.strip()
-            if wf_id not in BUILTIN_WORKFLOWS:
-                self._send_json(
-                    {"error": f"Unknown workflow '{wf_id}'", "available": list(BUILTIN_WORKFLOWS.keys())},
-                    status=404,
+            if wf_id in BUILTIN_WORKFLOWS:
+                result = self._run_builtin_workflow(wf_id)
+                self._get_audit_engine().record(
+                    category="workflow",
+                    action=f"builtin:{wf_id}",
+                    status=str(result.get("status", "ok")),
+                    duration_ms=float(result.get("duration_ms", 0.0)),
+                    source="web-api",
                 )
+                self._send_json(result)
                 return
-            result = self._run_builtin_workflow(wf_id)
-            self._send_json(result)
+
+            wf_engine = self._get_workflow_engine()
+            if wf_engine.get_workflow(wf_id) is not None:
+                try:
+                    result = wf_engine.run_workflow(
+                        wf_id,
+                        variables=body.get("variables") if isinstance(body.get("variables"), dict) else None,
+                        dry_run=bool(body.get("dry_run", False)),
+                    )
+                    self._send_json(result)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            self._send_json(
+                {
+                    "error": f"Unknown workflow '{wf_id}'",
+                    "available": list(BUILTIN_WORKFLOWS.keys()) + [w["id"] for w in wf_engine.list_workflows()],
+                },
+                status=404,
+            )
+            return
+
+        elif route.startswith("/api/workflows/") and route.endswith("/run"):
+            wf_id = route[len("/api/workflows/"):-len("/run")].strip("/")
+            if not _SESSION_ID_RE.match(wf_id):
+                self._send_json({"error": "Invalid workflow id"}, status=400)
+                return
+            wf_engine = self._get_workflow_engine()
+            if wf_engine.get_workflow(wf_id) is None:
+                self._send_json({"error": f"Workflow '{wf_id}' not found"}, status=404)
+                return
+            try:
+                result = wf_engine.run_workflow(
+                    wf_id,
+                    variables=body.get("variables") if isinstance(body.get("variables"), dict) else None,
+                    dry_run=bool(body.get("dry_run", False)),
+                )
+                self._send_json(result)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
             return
 
         elif route == "/api/memories":
@@ -1685,6 +1831,14 @@ class KamWebHandler(SimpleHTTPRequestHandler):
                 self._send_json({"error": "'arguments' must be a JSON object"}, status=400)
                 return
             res = KamWebHandler.llm_client.agent.execute_tool(tool_name.strip(), tool_args)
+            self._get_audit_engine().record(
+                category="agent_tool",
+                action=tool_name.strip(),
+                status=str(res.get("status", "ok")) if isinstance(res, dict) else "ok",
+                duration_ms=float(res.get("execution_time_ms", 0.0)) if isinstance(res, dict) else 0.0,
+                details={"arg_keys": list(tool_args.keys())},
+                source="web-api",
+            )
             self._send_json({"tool": tool_name.strip(), "result": res})
             return
 

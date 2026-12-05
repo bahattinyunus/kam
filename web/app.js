@@ -979,6 +979,8 @@ function switchDrawerTab(tabId, btnEl) {
   if (tabId === "memory") {
     loadMemories();
     loadSchedules();
+    loadWorkflows();
+    loadAuditLog();
   }
 }
 
@@ -2966,5 +2968,168 @@ async function deleteSchedule(schedId) {
     showToast("Zamanlayıcı silindi", "info");
   } catch (err) {
     showToast("Zamanlayıcı silinemedi", "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// KAM v3.1: DAG İŞ AKIŞLARI, SİSTEM SAĞLIK DOKTORU VE DENETİM İZİ
+// ---------------------------------------------------------------------------
+async function loadWorkflows() {
+  const container = document.getElementById("workflows-list");
+  if (!container) return;
+  try {
+    const res = await fetch("/api/workflows");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const wfs = Array.isArray(data.dag_workflows) ? data.dag_workflows : [];
+    container.innerHTML = "";
+    if (!wfs.length) {
+      container.innerHTML = '<div class="empty-subtle">Kayıtlı iş akışı bulunamadı.</div>';
+      return;
+    }
+    wfs.forEach(wf => {
+      const card = document.createElement("div");
+      card.className = "workflow-card";
+
+      const info = document.createElement("div");
+      info.className = "workflow-card-info";
+
+      const title = document.createElement("div");
+      title.className = "workflow-card-title";
+      title.textContent = wf.name || wf.id;
+
+      const meta = document.createElement("div");
+      meta.className = "workflow-card-meta";
+      const stepCount = Array.isArray(wf.steps) ? wf.steps.length : 0;
+      const lastTxt = wf.last_run
+        ? ` · Son: ${wf.last_run.status} (${wf.last_run.duration_ms} ms)`
+        : "";
+      meta.textContent = `${stepCount} adım · ${wf.category || "system"}${lastTxt}`;
+
+      info.appendChild(title);
+      info.appendChild(meta);
+
+      const runBtn = document.createElement("button");
+      runBtn.type = "button";
+      runBtn.className = "workflow-run-btn";
+      runBtn.textContent = "Çalıştır";
+      runBtn.addEventListener("click", () => runDagWorkflow(wf.id, runBtn));
+
+      card.appendChild(info);
+      card.appendChild(runBtn);
+      container.appendChild(card);
+    });
+  } catch (err) {
+    container.innerHTML = '<div class="empty-subtle">İş akışları yüklenemedi.</div>';
+  }
+}
+
+async function runDagWorkflow(workflowId, btnEl) {
+  if (!workflowId) return;
+  const orig = btnEl ? btnEl.textContent : "Çalıştır";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "Koşuyor...";
+  }
+  try {
+    const res = await fetch(`/api/workflows/${encodeURIComponent(workflowId)}/run`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    showToast(
+      `İş akışı tamamlandı: ${data.succeeded_steps}/${data.total_steps} adım (${data.duration_ms} ms)`,
+      data.failed_steps === 0 ? "success" : "warn"
+    );
+    if (typeof appendKernelLog === "function") {
+      appendKernelLog("KAM-DAG", `${data.workflow_name}: ${data.status.toUpperCase()} (${data.duration_ms} ms)`, "jit");
+    }
+    await loadWorkflows();
+    await loadAuditLog();
+  } catch (err) {
+    showToast(`İş akışı hatası: ${err.message || "hata"}`, "error");
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = orig;
+    }
+  }
+}
+
+async function runSystemDoctor() {
+  const panel = document.getElementById("doctor-panel");
+  const btn = document.getElementById("btn-run-doctor");
+  if (!panel) return;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Taranıyor...";
+  }
+  try {
+    const res = await fetch("/api/doctor");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+
+    const scoreColor = data.health_score >= 90 ? "#10B981" : (data.health_score >= 75 ? "#F59E0B" : "#F43F5E");
+    let html = `<div class="doctor-score-header">
+      <span class="doctor-score-val" style="color:${scoreColor};">${data.health_score}/100</span>
+      <span class="doctor-grade-pill">${data.grade} · ${data.checks_passed}/${data.checks_total} OK (${data.duration_ms} ms)</span>
+    </div>`;
+    (data.checks || []).forEach(c => {
+      const dot = c.status === "ok" ? "#10B981" : (c.status === "warn" ? "#F59E0B" : "#F43F5E");
+      html += `<div class="doctor-check-row">
+        <span class="doctor-dot" style="background:${dot};"></span>
+        <div class="doctor-check-body">
+          <div class="doctor-check-name">${c.name}</div>
+          <div class="doctor-check-detail">${c.detail}</div>
+        </div>
+      </div>`;
+    });
+    panel.innerHTML = html;
+    showToast(`Sistem Sağlık Skoru: ${data.health_score}/100 (${data.grade})`, data.health_score >= 85 ? "success" : "warn");
+  } catch (err) {
+    panel.innerHTML = '<div class="empty-subtle">Sistem teşhisi çalıştırılamadı.</div>';
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Teşhis Et";
+    }
+  }
+}
+
+async function loadAuditLog() {
+  const statsEl = document.getElementById("audit-stats-row");
+  const listEl = document.getElementById("audit-list");
+  if (!listEl) return;
+  try {
+    const res = await fetch("/api/audit_log?limit=15");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const stats = data.stats || {};
+    if (statsEl) {
+      statsEl.innerHTML =
+        `<span>Toplam: <strong>${stats.total_events || 0}</strong></span>` +
+        `<span>Başarı: <strong>%${stats.success_rate_pct ?? 100}</strong></span>` +
+        `<span>Ort: <strong>${stats.avg_duration_ms || 0} ms</strong></span>`;
+    }
+    const events = Array.isArray(data.events) ? data.events : [];
+    listEl.innerHTML = "";
+    if (!events.length) {
+      listEl.innerHTML = '<div class="empty-subtle">Henüz denetim kaydı oluşmadı.</div>';
+      return;
+    }
+    events.slice(0, 10).forEach(ev => {
+      const row = document.createElement("div");
+      row.className = "audit-item";
+      const ok = ["success", "ok", "completed", "deployed", "dry_run"].includes(String(ev.status || "").toLowerCase());
+      row.innerHTML =
+        `<span class="audit-status-dot" style="background:${ok ? "#10B981" : "#F43F5E"};"></span>` +
+        `<span class="audit-action">${ev.action}</span>` +
+        `<span class="audit-meta">${ev.duration_ms} ms</span>`;
+      listEl.appendChild(row);
+    });
+  } catch (err) {
+    listEl.innerHTML = '<div class="empty-subtle">Denetim izi okunamadı.</div>';
   }
 }

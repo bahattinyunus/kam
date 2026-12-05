@@ -1318,5 +1318,125 @@ class TestKam(unittest.TestCase):
         micro_edge = CognitiveCouncilRouter.recommend_model_for_hardware(vram_gb=0, ram_gb=2)
         self.assertEqual(micro_edge["recommended_model"], "kam:1.5b")
 
+    def test_v31_workflow_engine_dag_cycle_templates_and_retry(self):
+        import tempfile
+        from kam.workflow_engine import KamWorkflowEngine
+
+        # 1) Döngüsel bağımlılık (cycle) tespiti reddetmeli
+        ok_cyc, _, err_cyc = KamWorkflowEngine.validate_and_order_steps([
+            {"id": "a", "tool": "noop", "depends_on": ["b"]},
+            {"id": "b", "tool": "noop", "depends_on": ["a"]},
+        ])
+        self.assertFalse(ok_cyc)
+        self.assertIn("döngüsel", err_cyc.lower())
+
+        # 2) Topolojik sıralama, şablon çözümleme ({{vars.x}}, {{step.field}}), retry ve kalıcılık
+        attempts_counter = {"flaky": 0}
+        executed_order = []
+
+        def fake_executor(tool_name, args):
+            executed_order.append((tool_name, args))
+            if tool_name == "produce_value":
+                return {"status": "success", "token": f"VAL_{args.get('seed')}"}
+            if tool_name == "flaky_step":
+                attempts_counter["flaky"] += 1
+                if attempts_counter["flaky"] == 1:
+                    return {"status": "error", "error": "transient"}
+                return {"status": "success", "received": args.get("payload")}
+            return {"status": "success"}
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store_file = os.path.join(tmpdir, "workflows.json")
+            engine = KamWorkflowEngine(storage_path=store_file, tool_executor=fake_executor)
+            created = engine.create_workflow(
+                name="Özel DAG Testi",
+                description="Şablon ve yeniden deneme doğrulaması",
+                steps=[
+                    {"id": "consume", "tool": "flaky_step", "arguments": {"payload": "{{produce.token}}"}, "depends_on": ["produce"], "max_retries": 2},
+                    {"id": "produce", "tool": "produce_value", "arguments": {"seed": "{{vars.code}}"}},
+                ],
+            )
+            run_res = engine.run_workflow(created["id"], variables={"code": "KAM31"})
+            self.assertEqual(run_res["status"], "completed")
+            self.assertEqual(run_res["succeeded_steps"], 2)
+            self.assertEqual(executed_order[0][0], "produce_value")
+            self.assertEqual(executed_order[-1][1]["payload"], "VAL_KAM31")
+            self.assertEqual(attempts_counter["flaky"], 2)
+
+            # Yeniden yüklemede kalıcılık ve çalışma geçmişi korunmalı
+            reloaded = KamWorkflowEngine(storage_path=store_file, tool_executor=fake_executor)
+            self.assertIsNotNone(reloaded.get_workflow(created["id"]))
+            self.assertEqual(len(reloaded.get_run_history(workflow_id=created["id"])), 1)
+            self.assertTrue(reloaded.delete_workflow(created["id"]))
+
+            # Yerleşik iş akışı silinemez
+            with self.assertRaises(ValueError):
+                reloaded.delete_workflow("cyber_defense_readiness")
+
+    def test_v31_workflow_engine_builtin_defense_and_dry_run(self):
+        import tempfile
+        from kam.workflow_engine import KamWorkflowEngine
+
+        agent = KamAutonomousAgent()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            engine = KamWorkflowEngine(
+                storage_path=os.path.join(tmpdir, "wf_def.json"),
+                tool_executor=lambda name, a: agent.execute_tool(name, a),
+            )
+            dry = engine.run_workflow("cyber_defense_readiness", dry_run=True)
+            self.assertEqual(dry["status"], "dry_run")
+            self.assertEqual(dry["total_steps"], 4)
+
+            live = engine.run_workflow("cyber_defense_readiness", dry_run=False)
+            self.assertEqual(live["status"], "completed")
+            self.assertEqual(live["failed_steps"], 0)
+            self.assertEqual(live["succeeded_steps"], 4)
+
+    def test_v31_audit_engine_and_system_doctor(self):
+        import tempfile
+        from kam.audit_engine import KamAuditEngine, KamSystemDoctor
+        from kam.workflow_engine import KamWorkflowEngine
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            audit = KamAuditEngine(storage_path=os.path.join(tmpdir, "audit.json"))
+            audit.record("agent_tool", "execute_python_code", status="success", duration_ms=12.4)
+            audit.record("security", "run_shell_command", status="blocked_by_safety_shield", duration_ms=1.1)
+            audit.record("workflow", "workflow:cyber_defense_readiness", status="completed", duration_ms=45.0)
+
+            stats = audit.get_stats()
+            self.assertEqual(stats["total_events"], 3)
+            self.assertEqual(stats["blocked_by_shield_count"], 1)
+            self.assertGreater(stats["avg_duration_ms"], 0.0)
+            self.assertEqual(len(audit.list_events(category="security")), 1)
+
+            wf_engine = KamWorkflowEngine(storage_path=os.path.join(tmpdir, "wf.json"))
+            doc = KamSystemDoctor.run_diagnostics(
+                knowledge_engine=LocalKnowledgeEngine(),
+                workflow_engine=wf_engine,
+                audit_engine=audit,
+                check_ollama=False,
+            )
+            self.assertEqual(doc["status"], "ok")
+            self.assertGreaterEqual(doc["health_score"], 85)
+            self.assertIn(doc["grade"], ("EXCELLENT", "GOOD"))
+            self.assertGreaterEqual(doc["checks_total"], 7)
+
+            cleared = audit.clear()
+            self.assertEqual(cleared, 3)
+            self.assertEqual(audit.get_stats()["total_events"], 0)
+
+    def test_v31_cli_doctor_workflows_and_audit(self):
+        import subprocess
+
+        res_wf = subprocess.run([sys.executable, "cli.py", "--workflows"], capture_output=True, text=True, check=True)
+        wf_data = json.loads(res_wf.stdout)
+        self.assertEqual(wf_data["engine"], "KAM-DAG-Workflow-Engine-v3.1")
+        self.assertGreaterEqual(len(wf_data["workflows"]), 4)
+
+        res_doc = subprocess.run([sys.executable, "cli.py", "--doctor"], capture_output=True, text=True, check=True)
+        doc_data = json.loads(res_doc.stdout)
+        self.assertEqual(doc_data["doctor_version"], "KAM-System-Doctor-v3.1")
+        self.assertGreaterEqual(doc_data["health_score"], 75)
+
 if __name__ == "__main__":
     unittest.main()

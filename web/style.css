@@ -1776,3 +1776,100 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* KAM v3.1: DAG İş Akışları, Sistem Doktoru & Denetim İzi */
+.workflows-list,
+.audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 8px;
+}
+
+.workflow-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 10px;
+}
+
+.workflow-card-info { min-width: 0; flex: 1; }
+.workflow-card-title { font-size: 12.5px; font-weight: 600; color: #f1f5f9; }
+.workflow-card-meta { font-size: 11px; color: #94a3b8; font-family: 'JetBrains Mono', monospace; margin-top: 2px; }
+
+.workflow-run-btn {
+  background: rgba(14, 165, 233, 0.14);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.workflow-run-btn:hover { background: rgba(14, 165, 233, 0.25); }
+.workflow-run-btn:disabled { opacity: 0.55; cursor: wait; }
+
+.doctor-panel {
+  margin-top: 8px;
+  padding: 10px 11px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 10px;
+}
+
+.doctor-score-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+.doctor-score-val { font-size: 18px; font-weight: 700; font-family: 'JetBrains Mono', monospace; }
+.doctor-grade-pill { font-size: 11px; color: #cbd5e1; font-family: 'JetBrains Mono', monospace; }
+
+.doctor-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 0;
+}
+.doctor-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; }
+.doctor-check-name { font-size: 12px; font-weight: 600; color: #e2e8f0; }
+.doctor-check-detail { font-size: 11px; color: #94a3b8; }
+
+.audit-stats-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 11px;
+  color: #94a3b8;
+  font-family: 'JetBrains Mono', monospace;
+}
+.audit-stats-row strong { color: #e2e8f0; }
+
+.audit-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  font-size: 11.5px;
+  font-family: 'JetBrains Mono', monospace;
+}
+.audit-status-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+.audit-action { flex: 1; color: #e2e8f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audit-meta { color: #64748b; font-size: 10.5px; }
+.empty-subtle { font-size: 11.5px; color: #64748b; padding: 4px 0; }

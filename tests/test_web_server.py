@@ -743,5 +743,101 @@ class TestWebServer(unittest.TestCase):
             KamWebHandler.session_store = orig_store
             KamWebHandler.llm_client.conversation_history[:] = orig_history
 
+    def test_v31_doctor_and_audit_log_api(self):
+        import tempfile
+        from kam.audit_engine import KamAuditEngine
+
+        orig_audit = KamWebHandler.audit_engine
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                KamWebHandler.audit_engine = KamAuditEngine(storage_path=os.path.join(tmpdir, "api_audit.json"))
+
+                # Araç çalıştır -> audit log'a otomatik yazılmalı
+                exec_payload = json.dumps({"tool": "execute_python_code", "arguments": {"code": "print(21 * 2)"}}).encode("utf-8")
+                req_ex = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/agent_execute",
+                    data=exec_payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_ex) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                # GET /api/audit_log
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/audit_log?limit=10") as resp:
+                    self.assertEqual(resp.status, 200)
+                    audit_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertGreaterEqual(audit_data["stats"]["total_events"], 1)
+                    self.assertEqual(audit_data["events"][0]["action"], "execute_python_code")
+
+                # GET /api/doctor?skip_ollama=1
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/doctor?skip_ollama=1") as resp:
+                    self.assertEqual(resp.status, 200)
+                    doc = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(doc["doctor_version"], "KAM-System-Doctor-v3.1")
+                    self.assertGreaterEqual(doc["health_score"], 80)
+
+                # DELETE /api/audit_log
+                req_del = urllib.request.Request(f"http://127.0.0.1:{self.port}/api/audit_log", method="DELETE")
+                with urllib.request.urlopen(req_del) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertGreaterEqual(json.loads(resp.read().decode("utf-8"))["cleared_events"], 1)
+        finally:
+            KamWebHandler.audit_engine = orig_audit
+
+    def test_v31_custom_dag_workflow_crud_and_run_api(self):
+        import tempfile
+        from kam.workflow_engine import KamWorkflowEngine
+
+        orig_wf = KamWebHandler.workflow_engine
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                KamWebHandler.workflow_engine = KamWorkflowEngine(
+                    storage_path=os.path.join(tmpdir, "api_wf.json"),
+                    tool_executor=lambda name, args: KamWebHandler.llm_client.agent.execute_tool(name, args),
+                )
+
+                # 1) Yeni özel DAG iş akışı oluştur
+                create_body = json.dumps({
+                    "name": "API Özel Hesaplama Akışı",
+                    "description": "Python CodeAct ile iki adımlı doğrulama",
+                    "steps": [
+                        {"id": "calc", "tool": "execute_python_code", "arguments": {"code": "print(10 + 20)"}},
+                        {"id": "verify", "tool": "execute_python_code", "arguments": {"code": "print('OK_{{calc.stdout}}')"}, "depends_on": ["calc"]},
+                    ],
+                }).encode("utf-8")
+                req_cr = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/workflows",
+                    data=create_body,
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_cr) as resp:
+                    self.assertEqual(resp.status, 201)
+                    created = json.loads(resp.read().decode("utf-8"))["workflow"]
+                    wf_id = created["id"]
+
+                # 2) POST /api/workflows/<id>/run
+                req_run = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/workflows/{wf_id}/run",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_run) as resp:
+                    self.assertEqual(resp.status, 200)
+                    run_res = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(run_res["status"], "completed")
+                    self.assertEqual(run_res["succeeded_steps"], 2)
+                    self.assertEqual(run_res["steps"][1]["result"]["stdout"], "OK_30")
+
+                # 3) DELETE /api/workflows/<id>
+                req_del = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/workflows/{wf_id}",
+                    method="DELETE",
+                )
+                with urllib.request.urlopen(req_del) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read().decode("utf-8"))["deleted_id"], wf_id)
+        finally:
+            KamWebHandler.workflow_engine = orig_wf
+
 if __name__ == "__main__":
     unittest.main()

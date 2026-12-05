@@ -29,6 +29,8 @@ from .radiation_ecc_scrubber import RadiationHardenedMemoryScrubber
 from .differential_game_evasion import DifferentialGameMissileEvasion
 from .autonomous_agent import KamAutonomousAgent
 from .real_llm import UniversalLLMClient
+from .workflow_engine import KamWorkflowEngine
+from .audit_engine import KamAuditEngine, KamSystemDoctor
 
 def main():
     parser = argparse.ArgumentParser(
@@ -169,8 +171,74 @@ def main():
         action="store_true",
         help="KAM Otonom Bilgisayar Ajanının hükmettiği tüm gerçek işletim sistemi ve savunma araçlarını listele"
     )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="KAM v3.1 Otonom Sistem Sağlık Doktoru: tüm çekirdek, güvenlik, bellek ve depolama alt sistemlerini denetle"
+    )
+    parser.add_argument(
+        "--workflows",
+        action="store_true",
+        help="Kayıtlı ve yerleşik çok adımlı DAG iş akışlarını ve son koşum geçmişini listele"
+    )
+    parser.add_argument(
+        "--run-workflow",
+        type=str,
+        default=None,
+        help="Belirtilen kimlikteki DAG iş akışını canlı olarak yürüt (örn. cyber_defense_readiness)"
+    )
+    parser.add_argument(
+        "--audit-log",
+        action="store_true",
+        help="Kalıcı denetim izi (Audit Trail) kayıtlarını ve başarı/gecikme istatistiklerini yazdır"
+    )
 
     args = parser.parse_args()
+
+    if args.doctor:
+        audit = KamAuditEngine()
+        wf_engine = KamWorkflowEngine()
+        report = KamSystemDoctor.run_diagnostics(
+            workflow_engine=wf_engine,
+            audit_engine=audit,
+        )
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return
+
+    if args.workflows:
+        wf_engine = KamWorkflowEngine()
+        print(json.dumps({
+            "engine": "KAM-DAG-Workflow-Engine-v3.1",
+            "workflows": wf_engine.list_workflows(),
+            "run_history": wf_engine.get_run_history(limit=15),
+        }, indent=2, ensure_ascii=False))
+        return
+
+    if args.run_workflow:
+        agent = KamAutonomousAgent()
+        audit = KamAuditEngine()
+        wf_engine = KamWorkflowEngine(
+            tool_executor=lambda name, a: agent.execute_tool(name, a),
+            audit_callback=lambda ev: audit.record(
+                category=ev.get("category", "workflow"),
+                action=ev.get("action", "workflow"),
+                status=ev.get("status", "completed"),
+                duration_ms=ev.get("duration_ms", 0.0),
+                details=ev.get("details", {}),
+                source="cli",
+            ),
+        )
+        res = wf_engine.run_workflow(args.run_workflow)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+
+    if args.audit_log:
+        audit = KamAuditEngine()
+        print(json.dumps({
+            "stats": audit.get_stats(),
+            "events": audit.list_events(limit=30),
+        }, indent=2, ensure_ascii=False))
+        return
 
     if args.agent_tools:
         agent = KamAutonomousAgent()

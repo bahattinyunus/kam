@@ -51,6 +51,8 @@ kaggle.json
 data/kaggle/
 data/kam_sessions.json
 data/kam_schedules.json
+data/kam_workflows.json
+data/kam_audit_log.json
 data/uploads/
 *.jsonl
 
