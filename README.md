@@ -116,3 +116,7 @@ Tüm modeller %100 yerel Ollama / GGUF uyumludur ve **8 GB VRAM** (örn. RTX 506
   <img src="assets/kam_logo.png" alt="KAM" width="44" style="border-radius: 10px;" /><br/>
   <strong>Baş Mimar:</strong> <a href="https://github.com/bahattinyunus">Bahattin Yunus ÇETİN (@bahattinyunus)</a> &middot; <a href="LICENSE">Apache 2.0</a>
 </p>
+
+<p align="center">
+  <sub>Design by <strong>Arat Dynamics</strong></sub>
+</p>
