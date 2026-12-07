@@ -137,9 +137,9 @@ pipeline_tag: text-generation
 
 <p align="center">
   <a href="https://github.com/bahattinyunus/kam"><img src="https://img.shields.io/badge/GitHub-bahattinyunus%2Fkam-0B0F19?style=flat-square&logo=github" alt="GitHub" /></a>
-  <img src="https://img.shields.io/badge/Release-KAM_Apex_v2.8-0EA5E9?style=flat-square" alt="KAM Apex v2.8" />
+  <img src="https://img.shields.io/badge/Release-KAM_Sovereign_OS_v4.0-0EA5E9?style=flat-square" alt="KAM v4.0" />
   <img src="https://img.shields.io/badge/Size-{spec['size_label'].replace(' ', '_')}-334155?style=flat-square" alt="Model Size" />
-  <img src="https://img.shields.io/badge/Tests-60%2F60_Passing-10B981?style=flat-square" alt="60/60 Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-87%2F87_Passing-10B981?style=flat-square" alt="87/87 Tests Passing" />
   <img src="https://img.shields.io/badge/Runtime-Air--Gapped_%7C_100%25_Local-0B0F19?style=flat-square" alt="Air-Gapped" />
 </p>
 
@@ -154,12 +154,12 @@ pipeline_tag: text-generation
 
 **{spec['role_summary']}**
 
-**KAM (v2.8 Apex)**; buluta tek bir bayt göndermeden çalışan, **Karl Friston Aktif Çıkarım ($F \to 0$)** matematiğini, **Linux eBPF çekirdek telemetrisini (`< 12 μs`)**, **bellek-içi C++20 JIT öz-onarımını (`41.2 ms`)** ve **6 adımlı kendini onaran ReAct + CodeAct otonom bilgisayar ajanını (40+ araç)** tek bir egemen çekirdekte birleştiren yerel yapay zekâ işletim motorudur.
+**KAM (v4.0 Sovereign OS)**; buluta tek bir bayt göndermeden çalışan, **Karl Friston Aktif Çıkarım ($F \to 0$)** matematiğini, **Linux eBPF çekirdek telemetrisini (`< 12 μs`)**, **bellek-içi C++20 JIT öz-onarımını (`41.2 ms`)**, **Multimodal Görsel Zekâ (Vision)**, **sıcak-yüklemeli eklenti motorunu (`plugins/*.py`)**, **4 dinamik Persona profilini** ve **6 adımlı kendini onaran ReAct + CodeAct otonom bilgisayar ajanını (40+ araç)** tek bir egemen çekirdekte birleştiren yerel yapay zekâ işletim motorudur.
 
 | Katman | Yetenek |
 | :--- | :--- |
-| **Otonom Bilgisayar Ajanı** | 6 adımlı kendini onaran ReAct + CodeAct döngüsü, 40+ Win32/PowerShell/Python/Web/Dosya aracı, sürükle-bırak dosya analizi, Türkçe sesli komut & TTS |
-| **Bilişsel Çekirdek & Bellek** | `kam:apex` (Qwen3-8B), 5-modelli Bilişsel Kurul (`kam:council`), uzun süreli epizodik bellek, BM25/TF-IDF bilgi motoru, kalıcı çoklu oturum |
+| **Otonom Bilgisayar Ajanı** | 6 adımlı kendini onaran ReAct + CodeAct döngüsü, 40+ Win32/PowerShell/Python/Web/Dosya aracı, **Multimodal Görsel Analiz**, sıcak-yüklemeli **Eklenti (`plugins/*.py`)**, otonom zamanlayıcı ve Türkçe sesli komut/TTS |
+| **Bilişsel Çekirdek & Bellek** | `kam:apex` (Qwen3-8B), 5-modelli Bilişsel Kurul (`kam:council`), 4 dinamik **Persona profili** (`sovereign`, `engineer`, `secops`, `minimal`), uzun süreli epizodik hafıza, BM25/TF-IDF bilgi motoru, kalıcı çoklu oturum |
 | **Çekirdek Öz-Onarım (JIT)** | `< 12 μs` Linux eBPF kancaları, `41.2 ms` bellek-içi C++20 JIT sıcak-yama (`memfd_create`), iki aşamalı AST güvenlik kalkanı |
 | **Taktik Savunma & Harp** | 17.4 GHz Bilişsel EW Radar (DRFM), Intent-to-Task C2 DAG, DARPA ANSR CBF Kalkanı, BFT & ML-KEM-768 PQC Sürü, 1550nm FSO Lazer, SECDED/TMR ECC, HJI 9G Füze Kaçınma |
 
@@ -218,7 +218,7 @@ def sync_hf_repo(
 
     # Mevcut dosyaları kontrol et
     existing_files = {
-        f.rfilename: (f.size or 0)
+        (getattr(f, "rfilename", None) or getattr(f, "path", "")): (getattr(f, "size", 0) or 0)
         for f in api.list_repo_tree(repo_id=repo_id, repo_type="model")
     }
 
@@ -244,7 +244,7 @@ def sync_hf_repo(
         path_in_repo="README.md",
         repo_id=repo_id,
         repo_type="model",
-        commit_message=f"docs: update {model_key} Sovereign Fleet v2.8 Apex Model Card (60/60 tests)",
+        commit_message=f"docs: update {model_key} Sovereign OS v4.0 Model Card (87/87 tests & refreshed banner)",
     )
     if os.path.exists(temp_readme):
         os.remove(temp_readme)
