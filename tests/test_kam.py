@@ -1324,8 +1324,8 @@ class TestKam(unittest.TestCase):
 
         # 1) Döngüsel bağımlılık (cycle) tespiti reddetmeli
         ok_cyc, _, err_cyc = KamWorkflowEngine.validate_and_order_steps([
-            {"id": "a", "tool": "noop", "depends_on": ["b"]},
-            {"id": "b", "tool": "noop", "depends_on": ["a"]},
+            {"id": "step_a", "tool": "noop", "depends_on": ["step_b"]},
+            {"id": "step_b", "tool": "noop", "depends_on": ["step_a"]},
         ])
         self.assertFalse(ok_cyc)
         self.assertIn("döngüsel", err_cyc.lower())
@@ -1437,6 +1437,357 @@ class TestKam(unittest.TestCase):
         doc_data = json.loads(res_doc.stdout)
         self.assertEqual(doc_data["doctor_version"], "KAM-System-Doctor-v3.1")
         self.assertGreaterEqual(doc_data["health_score"], 75)
+
+    def test_v4_plugin_manager_discovery_isolation_and_hot_reload(self):
+        import tempfile
+        from kam.plugin_manager import KamPluginManager
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Geçerli eklenti
+            with open(os.path.join(tmpdir, "echo_plugin.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    'PLUGIN_META = {"name": "echo_test", "description": "Yankı eklentisi", "version": "1.0.0"}\n'
+                    'def run(args):\n'
+                    '    return {"status": "success", "echo": args.get("msg", "")}\n'
+                )
+            # 2. _*.py atlanmalı
+            with open(os.path.join(tmpdir, "_private_helper.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    'PLUGIN_META = {"name": "should_skip", "description": "skip", "version": "1.0"}\n'
+                    'def run(args): return {"status": "success"}\n'
+                )
+            # 3. Sözdizimi bozuk eklenti (KAM'ı çökertmemeli)
+            with open(os.path.join(tmpdir, "broken_syntax.py"), "w", encoding="utf-8") as f:
+                f.write("def broken(:\n    pass\n")
+            # 4. Çalışma zamanı hatası fırlatan eklenti
+            with open(os.path.join(tmpdir, "crash_plugin.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    'PLUGIN_META = {"name": "crash_test", "description": "Hata fırlatır", "version": "1.0.0"}\n'
+                    'def run(args):\n'
+                    '    raise RuntimeError("beklenen eklenti hatası")\n'
+                )
+            # 5. SystemExit fırlatan ve geçersiz PLUGIN_META içeren eklentiler izole edilmeli
+            with open(os.path.join(tmpdir, "exit_plugin.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    'PLUGIN_META = {"name": "exit_test", "description": "SystemExit testi", "version": "1.0.0"}\n'
+                    'def run(args):\n'
+                    '    raise SystemExit(1)\n'
+                )
+            with open(os.path.join(tmpdir, "bad_meta_plugin.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    'PLUGIN_META = {"name": "bad name!", "description": "", "version": ""}\n'
+                    'def run(args): return {}\n'
+                )
+            with open(os.path.join(tmpdir, "scalar_plugin.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    'PLUGIN_META = {"name": "scalar_out", "description": "Skaler dönüş", "version": "1.0.0"}\n'
+                    'def run(args): return 42\n'
+                )
+
+            pm = KamPluginManager(tmpdir)
+            names = {p["name"] for p in pm.list_plugins()}
+            self.assertIn("echo_test", names)
+            self.assertIn("crash_test", names)
+            self.assertIn("exit_test", names)
+            self.assertIn("scalar_out", names)
+            self.assertNotIn("should_skip", names)
+            self.assertGreaterEqual(len(pm.get_load_errors()), 2)
+            self.assertTrue(pm.has_plugin("echo_test"))
+            self.assertTrue(pm.has_plugin("plugin:echo_test"))
+
+            ok_res = pm.execute("plugin:echo_test", {"msg": "Dirlik"})
+            self.assertEqual(ok_res["status"], "success")
+            self.assertEqual(ok_res["echo"], "Dirlik")
+
+            # Skaler dönüş sarmalanmalı; olmayan eklenti hata döndürmeli
+            scalar_res = pm.execute("scalar_out", {})
+            self.assertEqual(scalar_res["status"], "success")
+            self.assertEqual(scalar_res["result"], 42)
+            missing_res = pm.execute("nonexistent_plugin_xyz", {})
+            self.assertEqual(missing_res["status"], "error")
+
+            # Çalışma zamanı hatası ve SystemExit izole edilmeli
+            err_res = pm.execute("crash_test", {})
+            self.assertEqual(err_res["status"], "error")
+            self.assertIn("beklenen eklenti hatası", err_res["error"])
+
+            exit_res = pm.execute("exit_test", {})
+            self.assertEqual(exit_res["status"], "error")
+            self.assertIn("SystemExit", exit_res["error"])
+
+            # Hot-reload ile yeni eklenen eklenti anında keşfedilmeli ve eski dinamik modül temizlenmeli
+            old_mod_name = pm._plugins["echo_test"]["_mod_name"]
+            self.assertIn(old_mod_name, sys.modules)
+            with open(os.path.join(tmpdir, "hot_plugin.py"), "w", encoding="utf-8") as f:
+                f.write(
+                    'PLUGIN_META = {"name": "hot_new", "description": "Canlı yüklendi", "version": "2.0.0"}\n'
+                    'def run(args): return {"status": "success", "v": 2}\n'
+                )
+            reloaded = pm.reload()
+            self.assertNotIn(old_mod_name, sys.modules)
+            self.assertIn("hot_new", {p["name"] for p in reloaded})
+            self.assertEqual(pm.execute("hot_new", {})["v"], 2)
+
+    def test_v4_system_pulse_plugin_and_agent_host_bridge(self):
+        agent = KamAutonomousAgent()
+        tool_names = {t["name"] for t in agent.list_agent_tools()}
+        self.assertIn("plugin:system_pulse", tool_names)
+
+        # Hem plugin:<name> hem doğrudan <name> ile çalışmalı
+        r1 = agent.execute_tool("plugin:system_pulse", {})
+        self.assertEqual(r1["status"], "success")
+        self.assertEqual(r1["pulse"], "KAM v4.0 SOVEREIGN_PULSE_OK")
+        self.assertIn("hostname", r1)
+        self.assertIn("os_platform", r1)
+        self.assertIn("architecture", r1)
+        self.assertGreaterEqual(r1["cpu_cores"], 1)
+        self.assertGreaterEqual(r1["uptime_sec"], 0.0)
+        self.assertGreater(r1["epoch"], 0.0)
+        self.assertIn("timestamp", r1)
+
+        r2 = agent.execute_tool("system_pulse", {})
+        self.assertEqual(r2["status"], "success")
+        self.assertEqual(r2["kam_version"], "4.0")
+
+        # CodeAct host.plugin(...) köprüsü
+        py_res = agent.execute_tool("execute_python_code", {"code": "print(host.plugin('system_pulse', {})['pulse'])"})
+        self.assertEqual(py_res["status"], "success")
+        self.assertIn("KAM v4.0 SOVEREIGN_PULSE_OK", py_res["stdout"])
+
+    def test_v4_multimodal_extract_images_b64_and_security(self):
+        import base64
+        import tempfile
+        from kam.real_llm import UniversalLLMClient
+
+        client = UniversalLLMClient(ollama_url="http://127.0.0.1:9")
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+        webp_bytes = b"RIFF\x24\x00\x00\x00WEBP" + b"\x00" * 24
+        png4_bytes = b"\x89PNG\r\n\x1a\n" + b"\x04" * 32
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_png = os.path.join(tmpdir, "shot.png")
+            p_jpg = os.path.join(tmpdir, "photo.jpg")
+            p_webp = os.path.join(tmpdir, "banner.webp")
+            p_png4 = os.path.join(tmpdir, "extra.png")
+            p_fake = os.path.join(tmpdir, "fake.png")
+            p_big = os.path.join(tmpdir, "huge.png")
+
+            with open(p_png, "wb") as f:
+                f.write(png_bytes)
+            with open(p_jpg, "wb") as f:
+                f.write(jpg_bytes)
+            with open(p_webp, "wb") as f:
+                f.write(webp_bytes)
+            with open(p_png4, "wb") as f:
+                f.write(png4_bytes)
+            with open(p_fake, "wb") as f:
+                f.write(b"NOT_A_REAL_PNG_FILE_CONTENT")
+            with open(p_big, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * (4 * 1024 * 1024 + 128))
+
+            # 1. Geçerli PNG ([EKLİ GÖRSEL]) + JPEG ([EKLİ DOSYA]) + WEBP ([EKLİ GÖRSEL]) base64 olarak çıkarılmalı
+            imgs = client._extract_attached_images_b64(
+                f"[EKLİ GÖRSEL: {p_png}] [EKLİ DOSYA: {p_jpg}] [EKLİ GÖRSEL: {p_webp}] Analiz et"
+            )
+            self.assertEqual(len(imgs), 3)
+            decoded_set = {base64.b64decode(b) for b in imgs}
+            self.assertEqual(decoded_set, {png_bytes, jpg_bytes, webp_bytes})
+
+            # 2. Tekilleştirme (dedup) ve maksimum 3 görsel sınırı
+            dedup_imgs = client._extract_attached_images_b64(
+                f"[EKLİ GÖRSEL: {p_png}] [EKLİ GÖRSEL: {p_png}]"
+            )
+            self.assertEqual(len(dedup_imgs), 1)
+            capped_imgs = client._extract_attached_images_b64(
+                f"[EKLİ GÖRSEL: {p_png}] [EKLİ GÖRSEL: {p_jpg}] [EKLİ GÖRSEL: {p_webp}] [EKLİ GÖRSEL: {p_png4}]"
+            )
+            self.assertEqual(len(capped_imgs), 3)
+
+            # 3. Sahte magic-byte, path traversal (POSIX & Windows) ve >4MB görseller reddedilmeli
+            self.assertEqual(client._extract_attached_images_b64(f"[EKLİ GÖRSEL: {p_fake}]"), [])
+            self.assertEqual(client._extract_attached_images_b64("[EKLİ GÖRSEL: ../../etc/passwd.png]"), [])
+            self.assertEqual(client._extract_attached_images_b64(r"[EKLİ GÖRSEL: ..\..\Windows\secret.png]"), [])
+            self.assertEqual(client._extract_attached_images_b64(f"[EKLİ GÖRSEL: {p_big}]"), [])
+
+            # 4. Görsel odaklı oturum başlığı üretimi
+            self.assertEqual(
+                UniversalLLMClient.generate_session_title("[EKLİ GÖRSEL: data/uploads/ekran.png]"),
+                "Görsel: ekran.png",
+            )
+
+    def test_v4_multimodal_ollama_payload_and_personas_catalog(self):
+        import tempfile
+        from unittest.mock import patch, MagicMock
+        from kam.real_llm import UniversalLLMClient
+
+        client = UniversalLLMClient(ollama_url="http://127.0.0.1:9")
+
+        # 1. Dinamik Persona Profilleri
+        personas = client.list_personas()
+        p_keys = {p["key"] for p in personas}
+        self.assertEqual(p_keys, {"sovereign", "engineer", "secops", "minimal"})
+        self.assertEqual(client.get_active_persona()["key"], "sovereign")
+        self.assertIsNone(client._get_persona_directive())
+
+        client.set_persona("engineer")
+        self.assertEqual(client.get_active_persona()["key"], "engineer")
+        client.set_persona("SecOps")
+        self.assertEqual(client.get_active_persona()["key"], "secops")
+        active_flags = [p["key"] for p in client.list_personas() if p.get("active")]
+        self.assertEqual(active_flags, ["secops"])
+        self.assertIn("Siber Güvenlik", client._get_persona_directive())
+        client.set_persona("minimal")
+        self.assertEqual(client.get_active_persona()["key"], "minimal")
+        for bad_persona in ("unknown_persona_xyz", "", "   ", 123):
+            with self.assertRaises(ValueError):
+                client.set_persona(bad_persona)
+        client.set_persona("sovereign")
+
+        # 2. Yeni Nesil 2026 Model Kataloğu & Seçenekleri
+        for m_name in ("qwen3:14b", "qwen2.5-coder:14b", "deepseek-r1:14b", "gemma3:12b", "qwen2.5vl:7b", "llava:7b"):
+            opts = UniversalLLMClient._get_model_options(m_name)
+            self.assertIn("num_ctx", opts)
+            self.assertIn("num_gpu", opts)
+
+        # 3. Ollama /api/chat isteğinde `images` + persona yönergesi ve Gemini `inlineData` doğrulaması
+        captured_payloads = []
+
+        def _fake_urlopen(req, timeout=180):
+            captured_payloads.append(json.loads(req.data.decode("utf-8")))
+            cm = MagicMock()
+            cm.__enter__.return_value = [
+                json.dumps({"message": {"content": "Görsel incelendi."}, "done": True}).encode("utf-8") + b"\n"
+            ]
+            cm.__exit__.return_value = False
+            return cm
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_png = os.path.join(tmpdir, "ui.png")
+            with open(p_png, "wb") as f:
+                f.write(b"\x89PNG\r\n\x1a\n" + b"\x01" * 24)
+
+            client.set_persona("secops")
+            client.set_model("qwen2.5vl:7b")
+            with patch.object(client, "check_ollama_alive", return_value=True), \
+                 patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                out = "".join(client.generate_stream(f"[EKLİ GÖRSEL: {p_png}] Bu görseli açıkla"))
+            self.assertIn("Görsel incelendi", out)
+            self.assertGreaterEqual(len(captured_payloads), 1)
+            user_msgs = [m for m in captured_payloads[0]["messages"] if m["role"] == "user"]
+            sys_msgs = [m for m in captured_payloads[0]["messages"] if m["role"] == "system"]
+            self.assertTrue(any("images" in m and len(m["images"]) == 1 for m in user_msgs))
+            self.assertTrue(any("Siber Güvenlik" in m["content"] for m in sys_msgs))
+
+            # Gemini inlineData multimodal payload doğrulaması
+            gemini_payloads = []
+
+            def _fake_gemini_urlopen(req, timeout=30):
+                gemini_payloads.append(json.loads(req.data.decode("utf-8")))
+                cm = MagicMock()
+                resp = MagicMock()
+                resp.status = 200
+                resp.read.return_value = json.dumps({
+                    "candidates": [{"content": {"parts": [{"text": "Gemini görsel özeti."}]}}]
+                }).encode("utf-8")
+                cm.__enter__.return_value = resp
+                cm.__exit__.return_value = False
+                return cm
+
+            client.gemini_api_key = "test-gemini-key"
+            client.set_model("gemini-2.0-flash")
+            client.conversation_history = [{"role": "user", "content": f"[EKLİ GÖRSEL: {p_png}] İncele"}]
+            with patch("urllib.request.urlopen", side_effect=_fake_gemini_urlopen):
+                g_reply = client._call_gemini(f"[EKLİ GÖRSEL: {p_png}] İncele", "Sistem talimatı")
+            self.assertEqual(g_reply, "Gemini görsel özeti.")
+            self.assertEqual(len(gemini_payloads), 1)
+            parts = gemini_payloads[0]["contents"][-1]["parts"]
+            inline_parts = [pt["inlineData"] for pt in parts if "inlineData" in pt]
+            self.assertEqual(len(inline_parts), 1)
+            self.assertEqual(inline_parts[0]["mimeType"], "image/png")
+
+    def test_v4_vision_routing_and_14b_hybrid_hardware_tiers(self):
+        # 1. [EKLİ GÖRSEL:], görsel uzantılı [EKLİ DOSYA:] ve Türkçe/İngilizce görsel analiz istemleri -> qwen2.5vl:7b
+        r_tag = CognitiveCouncilRouter.select_specialist_model("[EKLİ GÖRSEL: data/uploads/x.png] Ne görünüyor?")
+        self.assertEqual(r_tag["selected_model"], "qwen2.5vl:7b")
+        self.assertEqual(r_tag["fallback_model"], "kam:apex")
+        self.assertEqual(r_tag["role"], "Multimodal Görsel Analiz")
+        self.assertEqual(r_tag["category"], "vision")
+
+        r_file_img = CognitiveCouncilRouter.select_specialist_model("[EKLİ DOSYA: data/uploads/chart.webp] Yorumla")
+        self.assertEqual(r_file_img["selected_model"], "qwen2.5vl:7b")
+        self.assertEqual(r_file_img["category"], "vision")
+
+        r_tr = CognitiveCouncilRouter.select_specialist_model("Bu görseli analiz et ve içindeki yazıyı oku")
+        self.assertEqual(r_tr["selected_model"], "qwen2.5vl:7b")
+
+        r_en = CognitiveCouncilRouter.select_specialist_model("Analyze this image and perform OCR")
+        self.assertEqual(r_en["selected_model"], "qwen2.5vl:7b")
+
+        # Termal kısma altında görsel analiz -> kam:apex fallback
+        r_hot = CognitiveCouncilRouter.select_specialist_model("[EKLİ GÖRSEL: x.png] İncele", npu_temp_c=90.0)
+        self.assertEqual(r_hot["selected_model"], "kam:apex")
+
+        # Ekran görüntüsü *alma* isteği yine computer_use (kam:coder) olmalı
+        r_cap = CognitiveCouncilRouter.select_specialist_model("Ekran görüntüsü al ve kaydet")
+        self.assertEqual(r_cap["selected_model"], "kam:coder")
+
+        # Routing matrix vision & multimodal_specialists (5 çekirdek uzman korunarak)
+        matrix = CognitiveCouncilRouter.explain_routing_matrix()
+        self.assertEqual(matrix["total_specialists"], 5)
+        self.assertIn("vision", matrix["category_routes"])
+        self.assertEqual(matrix["category_routes"]["vision"]["normal_model"], "qwen2.5vl:7b")
+        mm_ids = {m["model_id"] for m in matrix["multimodal_specialists"]}
+        self.assertEqual(mm_ids, {"qwen2.5vl:7b", "llava:7b"})
+
+        # RAG yanlış-pozitif koruması
+        ke = LocalKnowledgeEngine()
+        self.assertIsNone(ke.query("[EKLİ GÖRSEL: data/uploads/ankara.png] Bu görseli analiz et"))
+
+        # 2. 14B/2026 Hibrit Donanım Öneri Katmanları
+        hw_8_64 = CognitiveCouncilRouter.recommend_model_for_hardware(vram_gb=8, ram_gb=64)
+        self.assertEqual(hw_8_64["tier"], "APEX_GPU_8GB_HIGH_RAM_HYBRID")
+        self.assertEqual(hw_8_64["recommended_model"], "kam:apex")
+        self.assertEqual(hw_8_64["hybrid_model"], "qwen3:14b")
+        self.assertIn("qwen2.5-coder:14b", hw_8_64["hybrid_options"])
+        self.assertEqual(hw_8_64["vision_model"], "qwen2.5vl:7b")
+
+        hw_12_32 = CognitiveCouncilRouter.recommend_model_for_hardware(vram_gb=12, ram_gb=32)
+        self.assertEqual(hw_12_32["tier"], "NEXTGEN_14B_GPU_12GB")
+        self.assertEqual(hw_12_32["recommended_model"], "qwen3:14b")
+
+        hw_cpu_32 = CognitiveCouncilRouter.recommend_model_for_hardware(vram_gb=0, ram_gb=32)
+        self.assertEqual(hw_cpu_32["tier"], "CPU_HIGH_RAM_14B_HYBRID")
+        self.assertEqual(hw_cpu_32["recommended_model"], "kam:7b")
+        self.assertEqual(hw_cpu_32["hybrid_model"], "qwen3:14b")
+        self.assertEqual(hw_cpu_32["vision_model"], "llava:7b")
+
+    def test_v4_capture_and_describe_screen_safety(self):
+        import tempfile
+        from unittest.mock import patch
+
+        agent = KamAutonomousAgent()
+        self.assertTrue(hasattr(agent, "capture_and_describe_screen"))
+        orig_root = agent.workspace_root
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                agent.workspace_root = tmpdir
+
+                def _fake_shot(args):
+                    out_p = args["value"]
+                    with open(out_p, "wb") as f:
+                        f.write(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+                    return {"status": "success", "path": out_p, "resolution": "1920x1080"}
+
+                with patch.object(agent, "_tool_desktop_window_manager", side_effect=_fake_shot):
+                    res = agent.capture_and_describe_screen(filename="../evil_attempt.png")
+                self.assertEqual(res["status"], "success")
+                self.assertEqual(res["filename"], "evil_attempt.png")
+                self.assertNotIn("..", res["path"])
+                self.assertGreater(res["size_bytes"], 0)
+                self.assertTrue(res["vision_tag"].startswith("[EKLİ GÖRSEL:"))
+        finally:
+            agent.workspace_root = orig_root
 
 if __name__ == "__main__":
     unittest.main()

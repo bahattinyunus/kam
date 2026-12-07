@@ -336,6 +336,14 @@ class TelemetryOscilloscopeWidget(QWidget):
 # Ana Yerel Masaüstü Komuta Merkezi Penceresi (PyQt6 Native UI)
 # ---------------------------------------------------------------------------
 class KamDesktopWindow(QMainWindow):
+    IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+    DEFAULT_PERSONAS = [
+        ("sovereign", "Sovereign · Başbuğ"),
+        ("engineer", "Engineer · Başmühendis"),
+        ("secops", "SecOps · Siber Denetim"),
+        ("minimal", "Minimal · Yalın"),
+    ]
+
     def __init__(self):
         super().__init__()
         self.engine = KamEngine()
@@ -400,6 +408,9 @@ class KamDesktopWindow(QMainWindow):
 
         self.shortcut_export_chat = QShortcut(QKeySequence("Ctrl+E"), self)
         self.shortcut_export_chat.activated.connect(self._export_chat_markdown)
+
+        self.shortcut_reload_plugins = QShortcut(QKeySequence("Ctrl+R"), self)
+        self.shortcut_reload_plugins.activated.connect(self._reload_plugins)
 
     def closeEvent(self, event):
         if hasattr(self, "timer") and self.timer is not None:
@@ -645,6 +656,20 @@ class KamDesktopWindow(QMainWindow):
                 selection-color: #00E5FF;
                 outline: 0;
             }
+            QComboBox#PersonaCombo {
+                background-color: #0D111C;
+                color: #C4B5FD;
+                border: 1px solid #23203B;
+                border-radius: 7px;
+                padding: 5px 10px;
+                font-family: 'Consolas', monospace;
+                font-size: 11px;
+                font-weight: 700;
+            }
+            QComboBox#PersonaCombo:hover {
+                border-color: #8B5CF6;
+                color: #EDE9FE;
+            }
             QTextBrowser, QPlainTextEdit, QLineEdit {
                 background-color: #07090E;
                 color: #E2E8F0;
@@ -770,6 +795,13 @@ class KamDesktopWindow(QMainWindow):
             self.combo_model.setCurrentIndex(idx)
         self.combo_model.currentTextChanged.connect(self._on_model_changed)
         h_layout.addWidget(self.combo_model)
+
+        self.combo_persona = QComboBox()
+        self.combo_persona.setObjectName("PersonaCombo")
+        self.combo_persona.setToolTip("Bilişsel Persona Profili (sovereign / engineer / secops / minimal)")
+        self._populate_persona_combo()
+        self.combo_persona.currentIndexChanged.connect(self._on_persona_changed)
+        h_layout.addWidget(self.combo_persona)
 
         self.btn_voice_tts = QPushButton("🔊")
         self.btn_voice_tts.setObjectName("VoiceTtsBtn")
@@ -1109,7 +1141,7 @@ class KamDesktopWindow(QMainWindow):
         sb_layout.addWidget(self.lbl_hw_gpu)
         sb_layout.addStretch()
 
-        lbl_shortcuts_hint = QLabel("Ctrl+L Yeni Sohbet  ·  Ctrl+E Dışa Aktar (.md)  ·  Ctrl+Shift+S Sistem Paneli  ·  Dosya Sürükle-Bırak")
+        lbl_shortcuts_hint = QLabel("Ctrl+L Yeni  ·  Ctrl+E Dışa Aktar  ·  Ctrl+R Eklenti Yenile  ·  Ctrl+Shift+S Panel  ·  Görsel/Dosya Sürükle-Bırak")
         lbl_shortcuts_hint.setObjectName("HwHintLabel")
         sb_layout.addWidget(lbl_shortcuts_hint)
 
@@ -1364,9 +1396,9 @@ class KamDesktopWindow(QMainWindow):
     def _open_file_dialog(self):
         paths, _ = QFileDialog.getOpenFileNames(
             self,
-            "KAM'a Dosya Ekle",
+            "KAM'a Görsel veya Dosya Ekle",
             os.getcwd(),
-            "Tüm Dosyalar (*.*)",
+            "Tüm Dosyalar (*.*);;Görseller (*.png *.jpg *.jpeg *.webp);;Kod ve Metin (*.py *.cpp *.h *.js *.ts *.md *.json *.txt)",
         )
         for p in paths:
             self.attach_file(p)
@@ -1389,13 +1421,17 @@ class KamDesktopWindow(QMainWindow):
         if size_bytes > 20 * 1024 * 1024:
             self._log_kernel(f"[KAM-FILE]   [WARN]  Dosya çok büyük (>20 MB): {os.path.basename(abs_path)}")
             return False
+        ext = os.path.splitext(abs_path)[1].lower()
+        is_image = ext in self.IMAGE_EXTENSIONS
         self.attached_files.append({
             "path": abs_path,
             "name": os.path.basename(abs_path),
             "size": size_bytes,
+            "is_image": is_image,
         })
         self._refresh_attached_bar()
-        self._log_kernel(f"[KAM-FILE]   [ATTACH] Dosya eklendi: {os.path.basename(abs_path)} ({size_bytes:,} B)")
+        tag = "IMAGE" if is_image else "ATTACH"
+        self._log_kernel(f"[KAM-FILE]   [{tag}] {'Görsel' if is_image else 'Dosya'} eklendi: {os.path.basename(abs_path)} ({size_bytes:,} B)")
         return True
 
     def _remove_attached_file(self, abs_path: str):
@@ -1417,16 +1453,26 @@ class KamDesktopWindow(QMainWindow):
         for f_info in self.attached_files:
             size_kb = max(0.1, f_info["size"] / 1024.0)
             size_label = f"{size_kb:.1f} KB" if size_kb < 1024 else f"{size_kb / 1024.0:.1f} MB"
+            is_img = bool(
+                f_info.get("is_image")
+                or os.path.splitext(f_info["path"])[1].lower() in self.IMAGE_EXTENSIONS
+            )
             chip = QFrame()
+            chip_border = "#2E2654" if is_img else "#1E2C42"
+            chip_bg = "#121024" if is_img else "#101726"
             chip.setStyleSheet(
-                "QFrame { background-color: #101726; border: 1px solid #1E2C42; border-radius: 6px; }"
+                f"QFrame {{ background-color: {chip_bg}; border: 1px solid {chip_border}; border-radius: 6px; }}"
             )
             chip_layout = QHBoxLayout(chip)
             chip_layout.setContentsMargins(8, 3, 6, 3)
             chip_layout.setSpacing(6)
 
-            lbl = QLabel(f"📎 {f_info['name']} ({size_label})")
-            lbl.setStyleSheet("color: #38BDF8; font-family: 'Consolas'; font-size: 10px; font-weight: 700; border: none; background: transparent;")
+            icon = "🖼️" if is_img else "📎"
+            lbl_color = "#C4B5FD" if is_img else "#38BDF8"
+            lbl = QLabel(f"{icon} {f_info['name']} ({size_label})")
+            lbl.setStyleSheet(
+                f"color: {lbl_color}; font-family: 'Consolas'; font-size: 10px; font-weight: 700; border: none; background: transparent;"
+            )
             chip_layout.addWidget(lbl)
 
             btn_x = QPushButton("×")
@@ -1448,21 +1494,35 @@ class KamDesktopWindow(QMainWindow):
             return prompt, prompt
 
         context_blocks = []
-        display_names = []
+        file_names = []
+        image_names = []
         for f_info in self.attached_files:
             abs_path = f_info["path"]
             name = f_info["name"]
-            display_names.append(name)
-            # Diskte var olan gerçek dosyaları real_llm.py doğrudan okuyacağı için
-            # tam içeriği tekrar gömmeden yalnızca temiz [EKLİ DOSYA: <yol>] işareti geç.
-            if os.path.isfile(abs_path):
+            is_img = bool(
+                f_info.get("is_image")
+                or os.path.splitext(abs_path)[1].lower() in self.IMAGE_EXTENSIONS
+            )
+            if is_img:
+                image_names.append(name)
+                context_blocks.append(f"[EKLİ GÖRSEL: {abs_path}]")
+            elif os.path.isfile(abs_path):
+                # Diskte var olan gerçek dosyaları real_llm.py doğrudan okuyacağı için
+                # tam içeriği tekrar gömmeden yalnızca temiz [EKLİ DOSYA: <yol>] işareti geç.
+                file_names.append(name)
                 context_blocks.append(f"[EKLİ DOSYA: {abs_path}]")
             else:
+                file_names.append(name)
                 inline_preview = f_info.get("preview") or f"[Sanal dosya — boyut: {f_info.get('size', 0):,} bayt]"
                 context_blocks.append(f"[EKLİ DOSYA: {abs_path}]\n{inline_preview}\n[/EKLİ DOSYA]")
 
         llm_prompt = "\n".join(context_blocks) + "\n\n" + prompt
-        display_prompt = f"{prompt}\n📎 Ekli Dosya: {', '.join(display_names)}"
+        display_parts = [prompt]
+        if image_names:
+            display_parts.append(f"🖼️ Ekli Görsel: {', '.join(image_names)}")
+        if file_names:
+            display_parts.append(f"📎 Ekli Dosya: {', '.join(file_names)}")
+        display_prompt = "\n".join(display_parts)
         self.attached_files = []
         self._refresh_attached_bar()
         return llm_prompt, display_prompt
@@ -1611,6 +1671,92 @@ class KamDesktopWindow(QMainWindow):
         self.btn_toggle_hud.setChecked(new_state)
         self._toggle_side_panels(new_state)
 
+    def _populate_persona_combo(self):
+        self.combo_persona.blockSignals(True)
+        self.combo_persona.clear()
+        items = []
+        try:
+            list_fn = getattr(self.llm_client, "list_personas", None)
+            if callable(list_fn):
+                raw = list_fn()
+                if isinstance(raw, dict):
+                    for k, v in raw.items():
+                        label = v.get("label") or v.get("name") or k if isinstance(v, dict) else str(v)
+                        items.append((str(k), f"{k} · {label}" if label != k else str(k)))
+                elif isinstance(raw, (list, tuple)):
+                    for entry in raw:
+                        if isinstance(entry, dict):
+                            k = str(entry.get("key") or entry.get("id") or entry.get("name") or "").strip()
+                            label = str(entry.get("label") or entry.get("title") or entry.get("name") or k).strip()
+                            if k:
+                                items.append((k, f"{k} · {label}" if label and label != k else k))
+                        elif isinstance(entry, str) and entry.strip():
+                            items.append((entry.strip(), entry.strip()))
+        except Exception:
+            items = []
+
+        if not items:
+            items = list(self.DEFAULT_PERSONAS)
+
+        for key, label in items:
+            self.combo_persona.addItem(label, key)
+
+        active_key = "sovereign"
+        try:
+            get_fn = getattr(self.llm_client, "get_active_persona", None)
+            if callable(get_fn):
+                res = get_fn()
+                if isinstance(res, dict):
+                    active_key = str(res.get("key") or res.get("id") or active_key)
+                elif isinstance(res, str) and res.strip():
+                    active_key = res.strip()
+        except Exception:
+            pass
+
+        idx = self.combo_persona.findData(active_key)
+        if idx >= 0:
+            self.combo_persona.setCurrentIndex(idx)
+        self.combo_persona.blockSignals(False)
+
+    def _on_persona_changed(self, index: int):
+        if index < 0:
+            return
+        persona_key = self.combo_persona.itemData(index) or self.combo_persona.itemText(index)
+        if not persona_key:
+            return
+        try:
+            set_fn = getattr(self.llm_client, "set_persona", None)
+            if callable(set_fn):
+                set_fn(persona_key)
+            else:
+                setattr(self.llm_client, "active_persona", persona_key)
+            self._log_kernel(f"[KAM-AGENT]  [PERSONA] Bilişsel persona değiştirildi: {persona_key}")
+        except Exception as exc:
+            self._log_kernel(f"[KAM-AGENT]  [WARN]  Persona değiştirilemedi ({persona_key}): {exc}")
+
+    def _reload_plugins(self) -> int:
+        agent = getattr(self.llm_client, "agent", None)
+        pm = getattr(agent, "plugin_manager", None) if agent is not None else None
+        if pm is None or not hasattr(pm, "reload"):
+            self._log_kernel("[KAM-PLUGIN] [INFO]  Eklenti yöneticisi henüz etkin değil.")
+            return 0
+        try:
+            plugins = pm.reload()
+            count = len(plugins) if isinstance(plugins, (list, tuple, dict)) else 0
+            names = []
+            if isinstance(plugins, (list, tuple)):
+                for p in plugins:
+                    if isinstance(p, dict) and p.get("name"):
+                        names.append(str(p["name"]))
+                    elif isinstance(p, str):
+                        names.append(p)
+            suffix = f" ({', '.join(names)})" if names else ""
+            self._log_kernel(f"[KAM-PLUGIN] [RELOAD] {count} eklenti sıcak-yenilendi{suffix}.")
+            return count
+        except Exception as exc:
+            self._log_kernel(f"[KAM-PLUGIN] [ERROR] Eklenti yenileme hatası: {exc}")
+            return 0
+
     def _on_model_changed(self, model_name: str):
         if not model_name:
             return
@@ -1651,7 +1797,11 @@ class KamDesktopWindow(QMainWindow):
         if not text and not self.attached_files:
             return
         if not text and self.attached_files:
-            text = "Ekli dosyayı analiz et ve özetle."
+            has_img = any(
+                f.get("is_image") or os.path.splitext(f["path"])[1].lower() in self.IMAGE_EXTENSIONS
+                for f in self.attached_files
+            )
+            text = "Ekli görseli analiz et ve açıkla." if has_img else "Ekli dosyayı analiz et ve özetle."
         self.input_line.clear()
         self._send_prompt(text)
 

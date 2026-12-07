@@ -19,8 +19,8 @@ class TestWebServer(unittest.TestCase):
         KamWebHandler.knowledge = LocalKnowledgeEngine()
         KamWebHandler.llm_client = UniversalLLMClient(ollama_url="http://127.0.0.1:9")
 
-        cls.port = 8899
-        cls.server = ThreadingHTTPServer(("127.0.0.1", cls.port), KamWebHandler)
+        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), KamWebHandler)
+        cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever)
         cls.thread.daemon = True
         cls.thread.start()
@@ -838,6 +838,209 @@ class TestWebServer(unittest.TestCase):
                     self.assertEqual(json.loads(resp.read().decode("utf-8"))["deleted_id"], wf_id)
         finally:
             KamWebHandler.workflow_engine = orig_wf
+
+    def test_v4_upload_base64_image_valid_and_data_uri(self):
+        import base64
+        import tempfile
+
+        orig_uploads_dir = KamWebHandler.uploads_dir
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                KamWebHandler.uploads_dir = tmpdir
+                url = f"http://127.0.0.1:{self.port}/api/upload"
+
+                png_raw = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+                jpg_raw = b"\xff\xd8\xff\xe0" + b"\x11" * 32
+                webp_raw = b"RIFF\x24\x00\x00\x00WEBP" + b"\x22" * 24
+
+                # 1. Ham base64 PNG yükleme
+                req_png = urllib.request.Request(
+                    url,
+                    data=json.dumps({
+                        "filename": "ekran.png",
+                        "content_base64": base64.b64encode(png_raw).decode("ascii"),
+                        "is_base64": True,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_png) as resp:
+                    self.assertEqual(resp.status, 200)
+                    res_png = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(res_png["status"], "ok")
+                    self.assertTrue(res_png["is_image"])
+                    self.assertEqual(res_png["size_bytes"], len(png_raw))
+                    self.assertEqual(res_png["path"], "data/uploads/ekran.png")
+                self.assertTrue(os.path.isfile(os.path.join(tmpdir, "ekran.png")))
+
+                # 2. data:image/jpeg;base64,... URI + WEBP yükleme
+                for fname, raw, prefix in (
+                    ("foto.jpg", jpg_raw, "data:image/jpeg;base64,"),
+                    ("afis.webp", webp_raw, ""),
+                ):
+                    req = urllib.request.Request(
+                        url,
+                        data=json.dumps({
+                            "filename": fname,
+                            "content_base64": prefix + base64.b64encode(raw).decode("ascii"),
+                            "is_base64": True,
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req) as resp:
+                        self.assertEqual(resp.status, 200)
+                        data = json.loads(resp.read().decode("utf-8"))
+                        self.assertTrue(data["is_image"])
+                        self.assertEqual(data["size_bytes"], len(raw))
+        finally:
+            KamWebHandler.uploads_dir = orig_uploads_dir
+
+    def test_v4_upload_base64_image_security_400_and_413(self):
+        import base64
+        import tempfile
+        import urllib.error
+
+        orig_uploads_dir = KamWebHandler.uploads_dir
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                KamWebHandler.uploads_dir = tmpdir
+                url = f"http://127.0.0.1:{self.port}/api/upload"
+                png_valid_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 24).decode("ascii")
+                jpg_valid_b64 = base64.b64encode(b"\xff\xd8\xff\xe0" + b"\x00" * 24).decode("ascii")
+                spoof_b64 = base64.b64encode(b"<html>not a png image</html>").decode("ascii")
+
+                bad_cases = [
+                    # Sahte magic bytes
+                    {"filename": "spoof.png", "content_base64": spoof_b64, "is_base64": True},
+                    # Uzantı / magic byte uyuşmazlığı (JPEG baytları .png olarak)
+                    {"filename": "mismatch.png", "content_base64": jpg_valid_b64, "is_base64": True},
+                    # İzin verilmeyen görsel uzantısı (.svg / .exe)
+                    {"filename": "vector.svg", "content_base64": spoof_b64, "is_base64": True},
+                    # Sahte data URI şeması (text/plain veya image/svg+xml)
+                    {"filename": "baduri.png", "content_base64": "data:text/plain;base64," + png_valid_b64, "is_base64": True},
+                    # Geçersiz base64 ve boş içerik
+                    {"filename": "broken.png", "content_base64": "!!!not-base64!!!", "is_base64": True},
+                    {"filename": "empty.png", "content_base64": "", "is_base64": True},
+                    # Path traversal (POSIX & Windows) ve ayrılmış Windows cihaz adı
+                    {"filename": "../escape.png", "content_base64": png_valid_b64, "is_base64": True},
+                    {"filename": r"sub\escape.png", "content_base64": png_valid_b64, "is_base64": True},
+                    {"filename": "CON.png", "content_base64": png_valid_b64, "is_base64": True},
+                ]
+                for case in bad_cases:
+                    req_bad = urllib.request.Request(
+                        url,
+                        data=json.dumps(case).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError, msg=f"Expected 400 for {case['filename']}") as ctx:
+                        urllib.request.urlopen(req_bad)
+                    self.assertEqual(ctx.exception.code, 400)
+
+                # >5 MB görsel -> HTTP 413
+                big_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * (5 * 1024 * 1024 + 64)
+                req_big = urllib.request.Request(
+                    url,
+                    data=json.dumps({
+                        "filename": "oversize.png",
+                        "content_base64": base64.b64encode(big_png).decode("ascii"),
+                        "is_base64": True,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_413:
+                    urllib.request.urlopen(req_big)
+                self.assertEqual(ctx_413.exception.code, 413)
+        finally:
+            KamWebHandler.uploads_dir = orig_uploads_dir
+
+    def test_v4_plugins_list_and_reload_api(self):
+        import tempfile
+        from kam.plugin_manager import KamPluginManager
+
+        # 1. GET /api/plugins -> system_pulse yüklü olmalı
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/plugins") as resp:
+            self.assertEqual(resp.status, 200)
+            data = json.loads(resp.read().decode("utf-8"))
+            self.assertGreaterEqual(data["total"], 1)
+            names = {p["name"] for p in data["plugins"]}
+            self.assertIn("system_pulse", names)
+
+        # 2. İzole geçici dizinde canlı hot-reload + bozuk eklenti izolasyonu doğrulaması
+        agent = KamWebHandler.llm_client.agent
+        orig_pm = agent.plugin_manager
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with open(os.path.join(tmpdir, "broken_api_plugin.py"), "w", encoding="utf-8") as f:
+                    f.write("def syntax_err(:\n    pass\n")
+                agent.plugin_manager = KamPluginManager(tmpdir)
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/plugins") as resp:
+                    self.assertEqual(resp.status, 200)
+                    d0 = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(d0["total"], 0)
+
+                # Yeni geçerli eklenti ekle ve POST /api/plugins/reload ile canlı yükle
+                with open(os.path.join(tmpdir, "live_api_plugin.py"), "w", encoding="utf-8") as f:
+                    f.write(
+                        'PLUGIN_META = {"name": "live_api_test", "description": "API Hot-Reload testi", "version": "1.0.0"}\n'
+                        'def run(args): return {"status": "success", "ok": True}\n'
+                    )
+
+                req_rel = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/plugins/reload",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_rel) as resp:
+                    self.assertEqual(resp.status, 200)
+                    rel_data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(rel_data["status"], "ok")
+                    self.assertEqual(rel_data["total"], 1)
+                    self.assertEqual(rel_data["plugins"][0]["name"], "live_api_test")
+        finally:
+            agent.plugin_manager = orig_pm
+
+    def test_v4_personas_get_and_post_api(self):
+        import urllib.error
+
+        orig_persona = KamWebHandler.llm_client.get_active_persona()["key"]
+        try:
+            # 1. GET /api/personas -> 4 persona + aktif anahtar
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/personas") as resp:
+                self.assertEqual(resp.status, 200)
+                pdata = json.loads(resp.read().decode("utf-8"))
+                self.assertIn("active", pdata)
+                pkeys = {p["key"] for p in pdata["personas"]}
+                self.assertEqual(pkeys, {"sovereign", "engineer", "secops", "minimal"})
+
+            # 2. POST /api/personas -> secops'a geçiş ve GET ile kalıcılık doğrulaması
+            req_sw = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}/api/personas",
+                data=json.dumps({"persona": "secops"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(req_sw) as resp:
+                self.assertEqual(resp.status, 200)
+                sw = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(sw["status"], "ok")
+                self.assertEqual(sw["active"], "secops")
+            self.assertEqual(KamWebHandler.llm_client.get_active_persona()["key"], "secops")
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/api/personas") as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["active"], "secops")
+
+            # 3. Bilinmeyen, boş veya geçersiz tipte persona -> HTTP 400
+            for bad_p in ("nonexistent_persona", "", "   ", 42):
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{self.port}/api/personas",
+                    data=json.dumps({"persona": bad_p}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_400:
+                    urllib.request.urlopen(req_bad)
+                self.assertEqual(ctx_400.exception.code, 400)
+        finally:
+            KamWebHandler.llm_client.set_persona(orig_persona)
 
 if __name__ == "__main__":
     unittest.main()

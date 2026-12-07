@@ -12,7 +12,7 @@
   <a href="https://huggingface.co/bahattinyunus"><img src="https://img.shields.io/badge/Hugging_Face-8_Sovereign_Models-FFD21E?style=flat-square&logo=huggingface&logoColor=black" alt="Hugging Face Fleet" /></a>
   <img src="https://img.shields.io/badge/Runtime-Air--Gapped_%7C_100%25_Local-0B0F19?style=flat-square" alt="Air-Gapped" />
   <img src="https://img.shields.io/badge/Core-C%2B%2B20_JIT_%C2%B7_eBPF_%3C12%CE%BCs-0EA5E9?style=flat-square" alt="C++20 JIT and eBPF" />
-  <img src="https://img.shields.io/badge/Tests-71%2F71_Passing-10B981?style=flat-square" alt="Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-87%2F87_Passing-10B981?style=flat-square" alt="Tests Passing" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-334155?style=flat-square" alt="Apache 2.0" /></a>
 </p>
 
@@ -29,8 +29,8 @@
 
 | Katman | Yetenek |
 | :--- | :--- |
-| **Otonom Bilgisayar Ajanı** | 6 adımlı kendini onaran **ReAct + CodeAct** döngüsü, 40+ Win32/PowerShell/Python/Web/Dosya aracı, sürükle-bırak dosya analizi, Türkçe sesli komut & TTS |
-| **Bilişsel Çekirdek & Bellek** | `kam:apex` (Qwen3-8B), 5-modelli **Bilişsel Kurul (`kam:council`)**, uzun süreli epizodik bellek, BM25/TF-IDF yerel bilgi motoru, kalıcı çoklu oturum |
+| **Otonom Bilgisayar Ajanı** | 6 adımlı kendini onaran **ReAct + CodeAct** döngüsü, 40+ Win32/PowerShell/Python/Web/Dosya aracı, **Multimodal Görsel Analiz**, sıcak-yüklemeli **Eklenti (`plugins/*.py`)**, otonom zamanlayıcı ve Türkçe sesli komut/TTS |
+| **Bilişsel Çekirdek & Bellek** | `kam:apex` (Qwen3-8B), 5-modelli **Bilişsel Kurul (`kam:council`)**, 4 dinamik **Persona profili**, uzun süreli epizodik hafıza, BM25/TF-IDF bilgi motoru, kalıcı çoklu oturum |
 | **Çekirdek Öz-Onarım (JIT)** | `< 12 μs` Linux eBPF kancaları, `41.2 ms` bellek-içi **C++20 JIT** sıcak-yama (`memfd_create`), iki aşamalı **AST güvenlik kalkanı** |
 | **Taktik Savunma & Harp** | 17.4 GHz Bilişsel EW Radar (DRFM), Intent-to-Task C2 DAG, DARPA ANSR CBF Kalkanı, BFT & ML-KEM-768 PQC Sürü, 1550nm FSO Lazer, SECDED/TMR ECC, HJI 9G Füze Kaçınma |
 
@@ -58,8 +58,21 @@ cd kam
 - **CLI & Test Doğrulama**:
   ```bash
   python cli.py --help
-  python -m unittest discover -s tests -v   # 71/71 OK
+  python -m unittest discover -s tests -v   # 87/87 OK
   ```
+
+---
+
+## Multimodal Görsel Zekâ & Eklenti Ekosistemi (v4.0)
+
+<p align="center">
+  <img src="assets/kam_v4_multimodal_os.jpg" alt="KAM v4.0 Multimodal Vision & Sovereign OS" width="49%" />
+  <img src="assets/kam_v4_plugin_ecosystem.jpg" alt="KAM v4.0 Hot-Loadable Plugin & Fleet Ecosystem" width="49%" />
+</p>
+
+- **Multimodal Görsel Analiz:** Web veya PyQt6 penceresine `.png/.jpg/.webp` görselleri sürükleyip bırak; magic-byte doğrulamalı yükleme ile doğrudan Ollama Vision (`qwen2.5vl:7b`) / `kam:apex` veya Gemini'ye aktarılır.
+- **Sıcak-Yüklemeli Eklenti Motoru (`plugins/*.py`):** Kendi Python aracını `plugins/` klasörüne bırak, yeniden başlatmadan `Ctrl+R` veya `/api/plugins/reload` ile canlı yükle.
+- **Dinamik Persona Profilleri:** Tek tıkla `sovereign` (Başbuğ), `engineer` (Başmühendis), `secops` (Siber Güvenlik) veya `minimal` (Yalın Asistan) modları arasında geçiş yap.
 
 ---
 

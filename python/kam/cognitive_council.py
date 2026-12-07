@@ -117,6 +117,27 @@ class CognitiveCouncilRouter:
         ]
     )
 
+    # Açık görsel eki kalıbı ([EKLİ GÖRSEL: ...] veya görsel uzantılı [EKLİ DOSYA: ...])
+    _ATTACHED_IMAGE_RE = re.compile(
+        r"\[\s*ekli\s+gorsel\s*:|\[\s*ekli\s+dosya\s*:[^\]]+\.(?:png|jpe?g|webp)\s*\]"
+    )
+
+    # Multimodal / Görsel analiz kalıpları (TR + EN)
+    _VISION_PATTERNS: Tuple[Tuple[re.Pattern, float], ...] = tuple(
+        (re.compile(pat), weight)
+        for pat, weight in [
+            (r"\b(?:gorsel(?:i|de|deki|leri)?\s+(?:analiz|incele|acikla|oku|yorumla|tanimla|ne\s+var|ozetle)|gorsel\s+analiz\w*)\b", 2.5),
+            (r"\b(?:bu\s+gorsel\w*|bu\s+res(?:im|mi|imde)\w*|bu\s+fotograf\w*)\b", 2.2),
+            (r"\b(?:resm(?:i|in|inde|indeki)|fotograf(?:i|ta|taki|in))\s+(?:analiz|incele|acikla|oku|yorumla|ne\s+var|tanimla)\b", 2.5),
+            (r"\b(?:ekran\s+goruntus(?:unu|unde|undeki))\s+(?:analiz|incele|acikla|oku|yorumla|ne\s+var)\b", 2.5),
+            (r"\b(?:diyagram(?:i|da)|grafik(?:te|teki|i))\s+(?:analiz|incele|oku|yorumla|ne\s+var)\b", 2.2),
+            (r"\b(?:ocr\s+yap\w*|metni\s+gorselden\s+cikar|multimodal\s+(?:analiz|gorsel))\b", 2.4),
+            (r"\b(?:analyze|describe|inspect|explain|read)\s+(?:this\s+|the\s+)?(?:image|picture|photo|screenshot|diagram|chart)\b", 2.5),
+            (r"\b(?:what(?:'s|\s+is)\s+in\s+(?:this|the)\s+(?:image|picture|photo|screenshot))\b", 2.5),
+            (r"\b(?:vision\s+analysis|image\s+analysis|ocr\s+this|look\s+at\s+this\s+(?:image|photo|picture))\b", 2.4),
+        ]
+    )
+
     def __init__(self):
         self.inference = ActiveInferenceEngine()
         self.lyapunov = LyapunovCognitiveController()
@@ -147,10 +168,34 @@ class CognitiveCouncilRouter:
         norm = cls._normalize_prompt(prompt)
         thermal_throttled = npu_temp_c >= 85.0 or ram_mb <= 2048
 
+        has_attached_image = bool(cls._ATTACHED_IMAGE_RE.search(norm))
+        vision_score = cls._score_patterns(norm, cls._VISION_PATTERNS)
         code_score = cls._score_patterns(norm, cls._CODE_PATTERNS)
         computer_score = cls._score_patterns(norm, cls._COMPUTER_USE_PATTERNS)
         reasoning_score = cls._score_patterns(norm, cls._REASONING_PATTERNS)
         tactical_score = cls._score_patterns(norm, cls._TACTICAL_PATTERNS)
+
+        # 0. Multimodal / Görsel Analiz ([EKLİ GÖRSEL: ...] etiketi veya açık görsel inceleme istemi)
+        if has_attached_image or (
+            vision_score > 0.0
+            and vision_score >= code_score
+            and vision_score >= computer_score
+            and vision_score >= reasoning_score
+            and vision_score >= tactical_score
+        ):
+            selected_vision = "kam:apex" if thermal_throttled else "qwen2.5vl:7b"
+            return {
+                "selected_model": selected_vision,
+                "fallback_model": "kam:apex",
+                "role": "Multimodal Görsel Analiz",
+                "reason": (
+                    "İstemde ekli görsel ([EKLİ GÖRSEL]) tespit edildi; multimodal görsel analiz uzmanı seçildi."
+                    if has_attached_image
+                    else "İstemde görsel/resim/ekran görüntüsü analizi talebi tespit edildi."
+                ),
+                "category": "vision",
+                "thermal_throttled": thermal_throttled,
+            }
 
         # 1. Yazılım, C++20 JIT, eBPF, hata ayıklama ve çok dilli kod sentezi
         if code_score > 0.0 and code_score >= reasoning_score and code_score >= tactical_score:
@@ -312,6 +357,12 @@ class CognitiveCouncilRouter:
         ]
 
         category_routes = {
+            "vision": {
+                "normal_model": "qwen2.5vl:7b",
+                "throttled_model": "kam:apex",
+                "fallback_model": "kam:apex",
+                "pattern_count": len(cls._VISION_PATTERNS),
+            },
             "coding": {
                 "normal_model": "kam:coder",
                 "throttled_model": "kam:coder",
@@ -350,6 +401,7 @@ class CognitiveCouncilRouter:
             "thermal_throttle_threshold_c": 85.0,
             "low_ram_threshold_mb": 2048,
             "routing_priority": [
+                "vision",
                 "coding",
                 "computer_use",
                 "tactical",
@@ -358,6 +410,22 @@ class CognitiveCouncilRouter:
                 "general",
             ],
             "specialists": specialists,
+            "multimodal_specialists": [
+                {
+                    "model_id": "qwen2.5vl:7b",
+                    "fallback_model": "kam:apex",
+                    "role": "Multimodal Görsel Analiz",
+                    "categories": ["vision"],
+                    "min_ram_mb": 6144,
+                },
+                {
+                    "model_id": "llava:7b",
+                    "fallback_model": "kam:apex",
+                    "role": "Alternatif Multimodal Görsel Analiz",
+                    "categories": ["vision"],
+                    "min_ram_mb": 6144,
+                },
+            ],
             "category_routes": category_routes,
             "supported_crisis_hints": [
                 "SDR", "THERMAL", "DRFM", "EW", "CAN", "GNSS",
@@ -374,8 +442,9 @@ class CognitiveCouncilRouter:
     ) -> Dict[str, Any]:
         """
         GPU VRAM (GB) ve sistem RAM (GB) kapasitesine göre en uygun yerel KAM modelini,
-        bağlam penceresini (num_ctx) ve GPU katman dağıtımını önerir.
-        Örn: RTX 5060 8 GB VRAM + 64 GB RAM -> kam:apex + 16384 ctx.
+        bağlam penceresini (num_ctx), 2026 14B yüksek-RAM hibrit seçeneklerini ve görsel
+        model önerisini döndürür.
+        Örn: RTX 5060 8 GB VRAM + 64 GB RAM -> kam:apex (GPU-yerel, 16384 ctx) + qwen3:14b hibrit seçenek.
         """
         vram = max(0.0, float(vram_gb))
         ram = max(0.0, float(ram_gb))
@@ -390,8 +459,47 @@ class CognitiveCouncilRouter:
                 "vram_gb": vram,
                 "ram_gb": ram,
                 "speculative_draft_model": "kam:1.5b",
-                "secondary_models": ["kam:council", "kam:coder", "kam:r1", "kam:7b"],
-                "reason": "Yüksek VRAM (>=16 GB) ve geniş sistem belleğiyle tam 32K bağlamlı Apex/Kurul yürütmesi.",
+                "hybrid_model": "qwen3:14b",
+                "hybrid_options": ["qwen3:14b", "qwen2.5-coder:14b", "deepseek-r1:14b", "gemma3:12b"],
+                "vision_model": "qwen2.5vl:7b",
+                "secondary_models": ["kam:council", "qwen3:14b", "qwen2.5-coder:14b", "deepseek-r1:14b", "qwen2.5vl:7b"],
+                "reason": "Yüksek VRAM (>=16 GB) ve geniş sistem belleğiyle tam 32K bağlamlı Apex/14B GPU yürütmesi.",
+            }
+
+        if vram >= 12.0 and ram >= 24.0:
+            return {
+                "recommended_model": "qwen3:14b",
+                "num_ctx": 16384,
+                "num_gpu": 99,
+                "kv_cache_quant": "q8_0",
+                "tier": "NEXTGEN_14B_GPU_12GB",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": "kam:1.5b",
+                "hybrid_model": "qwen2.5-coder:14b",
+                "hybrid_options": ["qwen3:14b", "qwen2.5-coder:14b", "deepseek-r1:14b", "gemma3:12b"],
+                "vision_model": "qwen2.5vl:7b",
+                "secondary_models": ["kam:apex", "kam:council", "gemma3:12b", "qwen2.5vl:7b"],
+                "reason": "12 GB+ VRAM ve 24 GB+ RAM üzerinde 14B/12B yeni nesil modeller %100 GPU hızlandırmayla çalışır.",
+            }
+
+        if vram >= 8.0 and ram >= 32.0:
+            return {
+                "recommended_model": "kam:apex",
+                "num_ctx": 16384,
+                "num_gpu": 99,
+                "kv_cache_quant": "q8_0",
+                "tier": "APEX_GPU_8GB_HIGH_RAM_HYBRID",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": "kam:1.5b",
+                "hybrid_model": "qwen3:14b",
+                "hybrid_num_gpu": 28,
+                "hybrid_num_ctx": 16384,
+                "hybrid_options": ["qwen3:14b", "qwen2.5-coder:14b", "deepseek-r1:14b", "gemma3:12b"],
+                "vision_model": "qwen2.5vl:7b",
+                "secondary_models": ["kam:council", "qwen3:14b", "qwen2.5vl:7b", "kam:coder", "kam:r1", "kam:7b"],
+                "reason": "8 GB+ VRAM (örn. RTX 5060) + 32 GB+ RAM: GPU-yerel 16K kam:apex birincil; yüksek RAM hibrit katman paylaşımıyla qwen3:14b desteklenir.",
             }
 
         if vram >= 8.0 and ram >= 16.0:
@@ -404,11 +512,15 @@ class CognitiveCouncilRouter:
                 "vram_gb": vram,
                 "ram_gb": ram,
                 "speculative_draft_model": "kam:1.5b",
-                "secondary_models": ["kam:council", "kam:7b", "kam:coder", "kam:r1"],
+                "hybrid_model": "gemma3:12b",
+                "hybrid_options": ["gemma3:12b", "qwen2.5vl:7b"],
+                "vision_model": "qwen2.5vl:7b",
+                "secondary_models": ["kam:council", "qwen2.5vl:7b", "kam:7b", "kam:coder", "kam:r1"],
                 "reason": "8 GB+ VRAM (örn. RTX 5060) üzerinde %100 GPU hızlandırmalı 16K bağlamlı kam:apex optimumdur.",
             }
 
         if vram >= 6.0 and ram >= 8.0:
+            high_ram_hybrid = ["gemma3:12b", "qwen3:14b"] if ram >= 32.0 else []
             return {
                 "recommended_model": "kam:7b",
                 "num_ctx": 8192,
@@ -418,11 +530,15 @@ class CognitiveCouncilRouter:
                 "vram_gb": vram,
                 "ram_gb": ram,
                 "speculative_draft_model": "kam:1.5b",
+                "hybrid_model": high_ram_hybrid[0] if high_ram_hybrid else None,
+                "hybrid_options": high_ram_hybrid,
+                "vision_model": "qwen2.5vl:7b" if ram >= 16.0 else "llava:7b",
                 "secondary_models": ["kam:coder", "kam:r1", "kam:1.5b"],
                 "reason": "6 GB VRAM zarfında 4-bit KV-Cache ile kararlı 8K bağlamlı kam:7b seçildi.",
             }
 
         if vram >= 4.0 and ram >= 16.0:
+            high_ram_hybrid = ["gemma3:12b", "qwen3:14b"] if ram >= 32.0 else []
             return {
                 "recommended_model": "kam:7b",
                 "num_ctx": 8192,
@@ -432,6 +548,9 @@ class CognitiveCouncilRouter:
                 "vram_gb": vram,
                 "ram_gb": ram,
                 "speculative_draft_model": "kam:1.5b",
+                "hybrid_model": high_ram_hybrid[0] if high_ram_hybrid else None,
+                "hybrid_options": high_ram_hybrid,
+                "vision_model": "llava:7b",
                 "secondary_models": ["kam:1.5b", "kam:r1-nano"],
                 "reason": "4 GB VRAM + 16 GB+ RAM ile hibrit GPU/CPU katman paylaşımı (kam:7b, 8K ctx).",
             }
@@ -446,8 +565,28 @@ class CognitiveCouncilRouter:
                 "vram_gb": vram,
                 "ram_gb": ram,
                 "speculative_draft_model": None,
+                "hybrid_model": None,
+                "hybrid_options": [],
+                "vision_model": None,
                 "secondary_models": ["kam:r1-nano"],
                 "reason": "Kısıtlı sistem RAM'i nedeniyle 4 GB VRAM'e tam sığan yüksek hızlı kam:1.5b seçildi.",
+            }
+
+        if ram >= 32.0:
+            return {
+                "recommended_model": "kam:7b",
+                "num_ctx": 8192,
+                "num_gpu": 0,
+                "kv_cache_quant": "q4_0",
+                "tier": "CPU_HIGH_RAM_14B_HYBRID",
+                "vram_gb": vram,
+                "ram_gb": ram,
+                "speculative_draft_model": "kam:1.5b",
+                "hybrid_model": "qwen3:14b",
+                "hybrid_options": ["qwen3:14b", "gemma3:12b"],
+                "vision_model": "llava:7b",
+                "secondary_models": ["qwen3:14b", "kam:1.5b", "kam:r1-nano"],
+                "reason": "32 GB+ sistem RAM'inde CPU tabanlı 8K kam:7b birincil; yoğun muhakeme için qwen3:14b opsiyonu hazır.",
             }
 
         if ram >= 16.0:
@@ -460,6 +599,9 @@ class CognitiveCouncilRouter:
                 "vram_gb": vram,
                 "ram_gb": ram,
                 "speculative_draft_model": "kam:1.5b",
+                "hybrid_model": None,
+                "hybrid_options": [],
+                "vision_model": "llava:7b",
                 "secondary_models": ["kam:1.5b", "kam:r1-nano"],
                 "reason": "Harici GPU olmadan 16 GB+ sistem RAM'inde CPU tabanlı 8K bağlamlı kam:7b yürütmesi.",
             }
@@ -474,6 +616,9 @@ class CognitiveCouncilRouter:
                 "vram_gb": vram,
                 "ram_gb": ram,
                 "speculative_draft_model": None,
+                "hybrid_model": None,
+                "hybrid_options": [],
+                "vision_model": None,
                 "secondary_models": ["kam:r1-nano"],
                 "reason": "Kısıtlı donanım zarfı (4-15 GB RAM) için 4K bağlamlı mikro-uç model kam:1.5b seçildi.",
             }
@@ -487,6 +632,9 @@ class CognitiveCouncilRouter:
             "vram_gb": vram,
             "ram_gb": ram,
             "speculative_draft_model": None,
+            "hybrid_model": None,
+            "hybrid_options": [],
+            "vision_model": None,
             "secondary_models": ["kam:r1-nano"],
             "reason": "Ultra kısıtlı (<4 GB RAM) uç donanım için 2K bağlamlı en hafif profil (kam:1.5b).",
         }

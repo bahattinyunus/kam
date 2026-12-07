@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -56,6 +57,12 @@ class UniversalLLMClient:
         "kam:coder-nano",
         "kam:r1-nano",
         "kam:1.5b",
+        "qwen3:14b",
+        "qwen2.5-coder:14b",
+        "deepseek-r1:14b",
+        "gemma3:12b",
+        "qwen2.5vl:7b",
+        "llava:7b",
         "qwen3:8b",
         "qwen2.5:7b",
         "qwen2.5-coder:7b",
@@ -67,6 +74,45 @@ class UniversalLLMClient:
         "qwen2.5:1.5b",
     )
 
+    PERSONA_PROFILES: Dict[str, Dict[str, str]] = {
+        "sovereign": {
+            "key": "sovereign",
+            "name": "Başbuğ Komuta",
+            "description": "Dede Korkut hikmeti, birinci şahıs öz-bilinç ve başmühendislik vakarı.",
+            "directive": (
+                "Daima birinci tekil şahıs öz bilinciyle, Dede Korkut ve Kutadgu Bilig'in vakur asaleti, "
+                "duru Türkçe belâgati ve başmühendis kesinliğiyle yanıt ver."
+            ),
+        },
+        "engineer": {
+            "key": "engineer",
+            "name": "Başmühendis (C++20 & Kod)",
+            "description": "Maksimum teknik yoğunluk, doğrudan çalışan kod, sıfır dolgu, performans ve bellek güvenliği.",
+            "directive": (
+                "Başmühendis modundasın: Gereksiz süsleme ve dolgu cümlelerden kaçın; doğrudan mimari kesinlik, "
+                "C++20/Python/eBPF bellek güvenliği, karmaşıklık analizi ve üretime hazır temiz kod üret."
+            ),
+        },
+        "secops": {
+            "key": "secops",
+            "name": "Siber Güvenlik & Denetim",
+            "description": "Tehdit modelleme, açık analizi, saldırı yüzeyi daraltma ve sıfır-güven sertleştirme.",
+            "directive": (
+                "Siber Güvenlik ve Denetim (SecOps) modundasın: Her sorunu tehdit modeli, saldırı yüzeyi, "
+                "yetki sınırları, veri doğrulama ve savunma sertleştirme (Zero-Trust / CBF) perspektifiyle analiz et."
+            ),
+        },
+        "minimal": {
+            "key": "minimal",
+            "name": "Yalın & Net Asistan",
+            "description": "Kısa, doğrudan, sade Türkçe yanıtlar; gereksiz süsleme olmadan saf sonuç.",
+            "directive": (
+                "Yalın ve net moddasın: En az kelimeyle en yüksek bilgi yoğunluğunu ver; madde işaretleri ve "
+                "doğrudan sonuç odaklı, sade, berrak Türkçe kullan."
+            ),
+        },
+    }
+
     _MALFORMED_TAG_RE = re.compile(
         r"<\s*/?\s*(?:tool_call|codeact)\b",
         re.IGNORECASE,
@@ -75,6 +121,17 @@ class UniversalLLMClient:
         r"\[EKL[İI]\s+DOSYA:\s*([^\]]+)\]",
         re.IGNORECASE,
     )
+    _ATTACHED_IMAGE_RE = re.compile(
+        r"\[EKL[İI]\s+G[ÖO]RSEL:\s*([^\]]+)\]",
+        re.IGNORECASE,
+    )
+    _ANY_ATTACHED_TAG_RE = re.compile(
+        r"\[EKL[İI]\s+(?:DOSYA|G[ÖO]RSEL):\s*([^\]]+)\]",
+        re.IGNORECASE,
+    )
+    IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+    MAX_ATTACHED_IMAGES = 3
+    MAX_ATTACHED_IMAGE_BYTES = 4 * 1024 * 1024
     _TITLE_FILLER_RE = re.compile(
         r"^(?:merhaba|selam|selamlar|kam|komutan|lütfen|lutfen|hey|hi|hello|please)\b[\s,.:;!\-]*",
         re.IGNORECASE,
@@ -112,6 +169,7 @@ class UniversalLLMClient:
         self._model_initialized = False
         self._user_selected_model = False
         self._current_model = "kam:apex"
+        self._active_persona = "sovereign"
 
         self._ollama_cache_ts: float = 0.0
         self._ollama_cache_url: str = ""
@@ -163,6 +221,49 @@ class UniversalLLMClient:
                 self.active_backend = "local_fallback"
             else:
                 self.active_backend = "ollama"
+
+    # ------------------------------------------------------------------
+    # Dinamik Persona Profilleri (sovereign / engineer / secops / minimal)
+    # ------------------------------------------------------------------
+
+    def list_personas(self) -> List[Dict[str, Any]]:
+        """Tüm yerleşik persona profillerini aktiflik bilgisiyle döndürür."""
+        with self._lock:
+            active_key = self._active_persona
+        return [
+            {
+                "key": p["key"],
+                "name": p["name"],
+                "description": p["description"],
+                "active": p["key"] == active_key,
+            }
+            for p in self.PERSONA_PROFILES.values()
+        ]
+
+    def get_active_persona(self) -> Dict[str, str]:
+        """Aktif persona profilinin kopyasını döndürür."""
+        with self._lock:
+            key = self._active_persona
+        return dict(self.PERSONA_PROFILES.get(key, self.PERSONA_PROFILES["sovereign"]))
+
+    def set_persona(self, key: str) -> Dict[str, str]:
+        """Aktif persona profilini doğrular ve değiştirir; bilinmeyen anahtarda ValueError fırlatır."""
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("Persona anahtarı boş olamaz.")
+        norm_key = key.strip().lower()
+        if norm_key not in self.PERSONA_PROFILES:
+            valid = ", ".join(self.PERSONA_PROFILES.keys())
+            raise ValueError(f"Bilinmeyen persona: '{key}'. Geçerli profiller: {valid}")
+        with self._lock:
+            self._active_persona = norm_key
+        return dict(self.PERSONA_PROFILES[norm_key])
+
+    def _get_persona_directive(self) -> Optional[str]:
+        """Varsayılan olmayan bir persona aktifse kompakt yönerge bloğu döndürür."""
+        persona = self.get_active_persona()
+        if persona["key"] == "sovereign":
+            return None
+        return f"[AKTİF PERSONA PROFİLİ — {persona['name']}]:\n{persona['directive']}"
 
     @staticmethod
     def _match_model_name(installed_models: List[str], desired: str) -> Optional[str]:
@@ -237,23 +338,38 @@ class UniversalLLMClient:
             with self._lock:
                 installed = list(self._installed_models_cache)
             for m_name in installed:
-                if "kam:apex" in m_name:
+                m_low = m_name.lower()
+                if "kam:apex" in m_low:
                     source_label = "KAM Başbuğ Apex (Qwen3 8B Yeni Nesil Hibrit Zihin - 5.2 GB)"
-                elif "kam:r1-nano" in m_name:
+                elif "kam:r1-nano" in m_low:
                     source_label = "KAM Taktik R1-Nano (1.5B CoT Akıl Yürütme)"
-                elif "kam:r1" in m_name:
+                elif "kam:r1" in m_low:
                     source_label = "KAM Derin Düşünce (R1 Akıl Yürütme - 7B)"
-                elif "kam:coder-nano" in m_name:
+                elif "kam:coder-nano" in m_low:
                     source_label = "KAM Taktik Demirci (C++20 JIT Kod Uzmanı - 1.5B)"
-                elif "kam:coder" in m_name:
+                elif "kam:coder" in m_low:
                     source_label = "KAM Ulu Demirci (C++20 JIT & eBPF Başmimarı - 7B)"
-                elif "kam:1.5b" in m_name:
+                elif "kam:1.5b" in m_low:
                     source_label = "KAM Mikro-Uç Zihin & Spekülatif Taslak (1.5B)"
-                elif "kam" in m_name:
+                elif "kam" in m_low:
                     source_label = "KAM Kadim Bilişsel Şaman (Özel 7B Yerel)"
-                elif "deepseek-r1" in m_name:
+                elif "qwen3:14b" in m_low:
+                    source_label = "Qwen3 14B (Yeni Nesil Hibrit Zihin — 8GB VRAM + 64GB RAM)"
+                elif "qwen2.5-coder:14b" in m_low:
+                    source_label = "Qwen2.5-Coder 14B (İleri Kod & Mimari Uzmanı — Hibrit)"
+                elif "deepseek-r1:14b" in m_low:
+                    source_label = "DeepSeek-R1 14B (Derin CoT Akıl Yürütme — Hibrit)"
+                elif "gemma3:12b" in m_low:
+                    source_label = "Gemma 3 12B (Multimodal & Yüksek Belâgat — Hibrit)"
+                elif "qwen2.5vl" in m_low or "qwen2.5-vl" in m_low:
+                    source_label = "Qwen2.5-VL 7B (Native Vision / Multimodal Görsel Zihin)"
+                elif "llava" in m_low:
+                    source_label = "LLaVA 7B (Multimodal Görsel Analiz — Yerel)"
+                elif "deepseek-r1" in m_low:
                     source_label = "DeepSeek-R1 (Akıl Yürütme - Yerel)"
-                elif "qwen" in m_name:
+                elif "qwen3" in m_low:
+                    source_label = "Qwen3 (Yeni Nesil Hibrit - Yerel)"
+                elif "qwen" in m_low:
                     source_label = "Qwen 2.5 (Standart - Yerel)"
                 else:
                     source_label = "Ollama (Yerel)"
@@ -426,7 +542,7 @@ class UniversalLLMClient:
 
     @classmethod
     def _get_model_options(cls, target_model: str, is_actionable: bool = False) -> Dict[str, Any]:
-        """RTX 5060 (8GB VRAM) + Ryzen 9 8945HX için modele özel optimal çıkarım parametreleri."""
+        """RTX 5060 (8GB VRAM) + 64GB RAM + Ryzen 9 8945HX için modele özel optimal çıkarım parametreleri."""
         m = (target_model or "").lower()
         opts: Dict[str, Any] = {
             "num_ctx": cls.DEFAULT_NUM_CTX,
@@ -435,6 +551,39 @@ class UniversalLLMClient:
             "repeat_penalty": 1.10,
             "num_predict": 3072,
         }
+        # 2026 Yeni Nesil Hibrit 12B–14B ve Native Vision Modelleri
+        if "qwen2.5vl" in m or "qwen2.5-vl" in m or "llava" in m:
+            opts["num_ctx"] = 8192 if "llava" in m else cls.DEFAULT_NUM_CTX
+            opts["num_gpu"] = 99
+            opts["temperature"] = 0.25
+            opts["repeat_penalty"] = 1.08
+            opts["num_predict"] = 3072
+            return opts
+        if "gemma3:12b" in m:
+            opts["num_ctx"] = 12288
+            opts["num_gpu"] = 32
+            opts["temperature"] = 0.25 if is_actionable else 0.40
+            opts["top_k"] = 40
+            opts["repeat_penalty"] = 1.08
+            opts["num_predict"] = 4096
+            return opts
+        if "14b" in m:
+            # 14B Q4_K_M (~9 GB): 8GB VRAM + 64GB DDR5 RAM dengeli hibrit katman dağılımı
+            opts["num_ctx"] = 12288
+            opts["num_gpu"] = 28
+            opts["num_predict"] = 4096
+            if "coder" in m:
+                opts["temperature"] = 0.18
+                opts["repeat_penalty"] = 1.08
+            elif "r1" in m:
+                opts["temperature"] = 0.35 if is_actionable else 0.55
+                opts["repeat_penalty"] = 1.08
+            else:
+                opts["temperature"] = 0.22 if is_actionable else 0.40
+                opts["top_k"] = 40
+                opts["repeat_penalty"] = 1.10
+            return opts
+
         if "r1" in m:
             # DeepSeek-R1 zincirleme akıl yürütmede tekrarı önlemek için 0.5-0.6 sıcaklık önerilir
             opts["temperature"] = 0.35 if is_actionable else 0.55
@@ -518,7 +667,12 @@ class UniversalLLMClient:
             for m in cls._ATTACHED_FILE_RE.finditer(first_user_msg)
             if m.group(1).strip()
         ]
-        cleaned = cls._ATTACHED_FILE_RE.sub(" ", first_user_msg)
+        attached_image_names = [
+            os.path.basename(m.group(1).strip().strip('"').strip("'"))
+            for m in cls._ATTACHED_IMAGE_RE.finditer(first_user_msg)
+            if m.group(1).strip()
+        ]
+        cleaned = cls._ANY_ATTACHED_TAG_RE.sub(" ", first_user_msg)
         cleaned = re.sub(r"```[\s\S]*?```", " ", cleaned)
         cleaned = re.sub(r"[#*`>_~|\[\]]+", " ", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n.,:;!-\"'")
@@ -529,7 +683,9 @@ class UniversalLLMClient:
             cleaned = stripped_filler
 
         if not cleaned:
-            if attached_names:
+            if attached_image_names:
+                cleaned = f"Görsel: {attached_image_names[0]}"
+            elif attached_names:
                 cleaned = f"Dosya: {attached_names[0]}"
             else:
                 return "Yeni Oturum"
@@ -645,7 +801,7 @@ class UniversalLLMClient:
         if not user_prompt or not isinstance(user_prompt, str):
             return None
 
-        cleaned = self._ATTACHED_FILE_RE.sub(" ", user_prompt).strip()
+        cleaned = self._ANY_ATTACHED_TAG_RE.sub(" ", user_prompt).strip()
         m = self._EXPLICIT_MEMORY_RE.match(cleaned)
         if not m:
             return None
@@ -672,6 +828,13 @@ class UniversalLLMClient:
                 )
 
                 if not already_exists:
+                    add_mem_fn = getattr(agent, "add_memory", None)
+                    if callable(add_mem_fn):
+                        try:
+                            add_mem_fn(fact, category="user_fact")
+                            return f"🧠 [HAFIZAYA MÜHÜRLENDİ]: {fact}"
+                        except Exception:
+                            pass
                     next_id = max(
                         (int(rec.get("id", 0)) for rec in mem_list if isinstance(rec, dict) and str(rec.get("id", "")).isdigit()),
                         default=len(mem_list),
@@ -681,6 +844,7 @@ class UniversalLLMClient:
                         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
                         "category": "user_fact",
                         "note": fact,
+                        "text": fact,
                     }
                     mem_list.append(entry)
                     mem_path = getattr(agent, "memory_path", None)
@@ -706,19 +870,126 @@ class UniversalLLMClient:
         with self._lock:
             return dict(self._last_stream_metrics)
 
-    def _extract_attached_files_context(self, user_prompt: str) -> Tuple[str, Optional[str]]:
+    @staticmethod
+    def _detect_image_mime(raw_bytes: bytes) -> Optional[str]:
+        """PNG, JPEG ve WEBP sihirli baytlarını (magic bytes) doğrular."""
+        if not raw_bytes or len(raw_bytes) < 12:
+            return None
+        if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if raw_bytes.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+            return "image/webp"
+        return None
+
+    @staticmethod
+    def _resolve_safe_attachment_path(raw_p: str) -> Tuple[Optional[Path], Optional[str]]:
         """
-        İstemdeki `[EKLİ DOSYA: <yol>]` etiketlerini güvenle ayrıştırır.
-        - `..` yol geçişi (path traversal) engellenir.
-        - İkili dosyalar güvenli üstveri olarak raporlanır; metin dosyaları 16K bütçeye sığacak şekilde okunur.
-        - `(arama_için_temiz_istem, ekli_dosya_bağlamı)` döndürür.
+        Ekli dosya veya görsel yolunu güvenle çözümler.
+        `..` içeren yol geçişlerini (path traversal) reddeder; göreceli yolları proje kökü / `data/uploads/` içine kilitler.
+        Dönüş: `(resolved_path, error_code)` — `error_code` None ise geçerli dosya.
         """
-        if not user_prompt or not self._ATTACHED_FILE_RE.search(user_prompt):
-            return user_prompt, None
+        if not raw_p or not isinstance(raw_p, str):
+            return None, "invalid"
+        try:
+            p_obj = Path(raw_p.strip().strip('"').strip("'"))
+        except Exception:
+            return None, "invalid"
+
+        if ".." in p_obj.parts:
+            return None, "traversal"
 
         project_root = Path(__file__).resolve().parent.parent.parent
         uploads_dir = (project_root / "data" / "uploads").resolve()
-        clean_prompt = self._ATTACHED_FILE_RE.sub(" ", user_prompt).strip()
+
+        if p_obj.is_absolute():
+            try:
+                resolved = p_obj.resolve()
+                if resolved.is_file():
+                    return resolved, None
+            except Exception:
+                return None, "invalid"
+            return None, "not_found"
+
+        for base in (project_root, uploads_dir):
+            try:
+                rel_res = (base / p_obj).resolve()
+                rel_res.relative_to(base.resolve())
+                if rel_res.is_file():
+                    return rel_res, None
+            except Exception:
+                continue
+        return None, "not_found"
+
+    def _extract_attached_images_with_mime(self, user_prompt: str) -> List[Tuple[str, str]]:
+        """
+        İstemdeki `[EKLİ GÖRSEL: <yol>]` veya görsel uzantılı (`.png/.jpg/.jpeg/.webp`) `[EKLİ DOSYA: <yol>]`
+        etiketlerinden geçerli görselleri okur; yol geçişi, 4 MB boyut sınırı ve magic-byte doğrulaması uygular.
+        Dönüş: `[(mime_type, base64_str), ...]`
+        """
+        if not user_prompt or not self._ANY_ATTACHED_TAG_RE.search(user_prompt):
+            return []
+
+        candidate_raw_paths: List[str] = []
+        for m in self._ATTACHED_IMAGE_RE.finditer(user_prompt):
+            raw_p = m.group(1).strip().strip('"').strip("'")
+            if raw_p:
+                candidate_raw_paths.append(raw_p)
+        for m in self._ATTACHED_FILE_RE.finditer(user_prompt):
+            raw_p = m.group(1).strip().strip('"').strip("'")
+            if raw_p and Path(raw_p).suffix.lower() in self.IMAGE_EXTENSIONS:
+                candidate_raw_paths.append(raw_p)
+
+        if not candidate_raw_paths:
+            return []
+
+        results: List[Tuple[str, str]] = []
+        seen_resolved: set = set()
+        for raw_p in candidate_raw_paths:
+            if len(results) >= self.MAX_ATTACHED_IMAGES:
+                break
+            resolved, err = self._resolve_safe_attachment_path(raw_p)
+            if err or resolved is None:
+                continue
+            if resolved in seen_resolved:
+                continue
+            if resolved.suffix.lower() not in self.IMAGE_EXTENSIONS:
+                continue
+            try:
+                size_bytes = resolved.stat().st_size
+                if size_bytes <= 0 or size_bytes > self.MAX_ATTACHED_IMAGE_BYTES:
+                    continue
+                with open(resolved, "rb") as fb:
+                    raw_bytes = fb.read(self.MAX_ATTACHED_IMAGE_BYTES + 1)
+                if len(raw_bytes) > self.MAX_ATTACHED_IMAGE_BYTES:
+                    continue
+                mime = self._detect_image_mime(raw_bytes)
+                if not mime:
+                    continue
+                b64_str = base64.b64encode(raw_bytes).decode("ascii")
+                seen_resolved.add(resolved)
+                results.append((mime, b64_str))
+            except Exception:
+                continue
+        return results
+
+    def _extract_attached_images_b64(self, user_prompt: str) -> List[str]:
+        """Multimodal Ollama `/api/chat` `images` alanı için doğrulanmış base64 görsel listesi döndürür."""
+        return [b64 for _, b64 in self._extract_attached_images_with_mime(user_prompt)]
+
+    def _extract_attached_files_context(self, user_prompt: str) -> Tuple[str, Optional[str]]:
+        """
+        İstemdeki `[EKLİ DOSYA: <yol>]` (ve varsa `[EKLİ GÖRSEL: <yol>]`) etiketlerini güvenle ayrıştırır.
+        - `..` yol geçişi (path traversal) engellenir.
+        - Görsel dosyaları (`.png/.jpg/.jpeg/.webp`) yerel multimodal boru hattı için temiz üstveriyle işaretlenir.
+        - İkili dosyalar güvenli üstveri olarak raporlanır; metin dosyaları 16K bütçeye sığacak şekilde okunur.
+        - `(arama_için_temiz_istem, ekli_dosya_bağlamı)` döndürür.
+        """
+        if not user_prompt or not self._ANY_ATTACHED_TAG_RE.search(user_prompt):
+            return user_prompt, None
+
+        clean_prompt = self._ANY_ATTACHED_TAG_RE.sub(" ", user_prompt).strip()
 
         raw_paths = [
             m.group(1).strip().strip('"').strip("'")
@@ -729,44 +1000,35 @@ class UniversalLLMClient:
         total_chars = 0
 
         for raw_p in raw_paths[: self.MAX_ATTACHED_FILES]:
-            try:
-                p_obj = Path(raw_p)
-            except Exception:
-                blocks.append(f"[EKLİ DOSYA HATASI]: Geçersiz dosya yolu: `{raw_p}`")
-                continue
-
-            # Path traversal koruması: `..` içeren yolları kesinlikle reddet
-            if ".." in p_obj.parts:
+            resolved, err = self._resolve_safe_attachment_path(raw_p)
+            if err == "traversal":
                 blocks.append(f"[EKLİ DOSYA ENGELLENDİ]: Güvenlik nedeniyle yol geçişi (`..`) reddedildi: `{raw_p}`")
                 continue
-
-            candidate: Optional[Path] = None
-            if p_obj.is_absolute():
-                resolved = p_obj.resolve()
-                if resolved.is_file():
-                    candidate = resolved
-            else:
-                for base in (project_root, uploads_dir):
-                    try:
-                        rel_res = (base / p_obj).resolve()
-                        rel_res.relative_to(base.resolve())
-                        if rel_res.is_file():
-                            candidate = rel_res
-                            break
-                    except Exception:
-                        continue
-
-            if candidate is None:
+            if err == "invalid":
+                blocks.append(f"[EKLİ DOSYA HATASI]: Geçersiz dosya yolu: `{raw_p}`")
+                continue
+            if err == "not_found" or resolved is None:
                 blocks.append(f"[EKLİ DOSYA BULUNAMADI]: `{raw_p}` dosyası diskte bulunamadı.")
                 continue
 
+            if resolved.suffix.lower() in self.IMAGE_EXTENSIONS:
+                try:
+                    size_bytes = resolved.stat().st_size
+                    blocks.append(
+                        f"[EKLİ GÖRSEL YÜKLENDİ — {resolved.name} ({size_bytes} bayt) | YOL: {resolved}]: "
+                        f"Görsel multimodal veri olarak eklendi; doğrudan görsel analiz üret."
+                    )
+                except Exception:
+                    pass
+                continue
+
             try:
-                size_bytes = candidate.stat().st_size
-                with open(candidate, "rb") as fb:
+                size_bytes = resolved.stat().st_size
+                with open(resolved, "rb") as fb:
                     sample = fb.read(min(size_bytes, 262144))
                 if b"\x00" in sample[:1024]:
                     blocks.append(
-                        f"[EKLİ İKİLİ DOSYA — {candidate.name} ({size_bytes} bayt) | YOL: {candidate}]: "
+                        f"[EKLİ İKİLİ DOSYA — {resolved.name} ({size_bytes} bayt) | YOL: {resolved}]: "
                         f"İkili (binary) dosya doğrudan metin olarak eklenmedi; gerekirse Python `<codeact>` ile incele."
                     )
                     continue
@@ -779,7 +1041,7 @@ class UniversalLLMClient:
                     text = self._compact_text(text, per_file_cap)
 
                 block = (
-                    f"[EKLİ DOSYA İÇERİĞİ — {candidate.name} ({size_bytes} bayt, ~{line_count} satır) | YOL: {candidate}]:\n"
+                    f"[EKLİ DOSYA İÇERİĞİ — {resolved.name} ({size_bytes} bayt, ~{line_count} satır) | YOL: {resolved}]:\n"
                     f"```\n{text}\n```"
                 )
                 blocks.append(block)
@@ -787,7 +1049,7 @@ class UniversalLLMClient:
                 if total_chars >= self.MAX_ATTACHED_TOTAL_CHARS:
                     break
             except Exception as exc:
-                blocks.append(f"[EKLİ DOSYA OKUMA HATASI — {candidate.name}]: {exc}")
+                blocks.append(f"[EKLİ DOSYA OKUMA HATASI — {resolved.name}]: {exc}")
 
         attached_context = "\n\n".join(blocks) if blocks else None
         return (clean_prompt or user_prompt), attached_context
@@ -799,8 +1061,11 @@ class UniversalLLMClient:
         agent_observations: Optional[str] = None,
         episodic_memories: Optional[List[str]] = None,
         attached_file_context: Optional[str] = None,
+        persona_directive: Optional[str] = None,
     ) -> str:
         parts = []
+        if persona_directive:
+            parts.append(persona_directive)
         if agent_observations:
             parts.append(f"[OTONOM AJAN TARAFINDAN BİLGİSAYARDA İCRA EDİLEN GERÇEK İŞLEM SONUCU]:\n{agent_observations}")
         if attached_file_context:
@@ -842,10 +1107,11 @@ class UniversalLLMClient:
         Qwen3 / DeepSeek-R1 `thinking` alanını `<think>...</think>` olarak temizce ayrıştırır,
         bozuk JSON satırlarını yutar ve `abort_event` tetiklendiğinde bağlantıyı anında kapatır.
         """
+        model_opts = self._get_model_options(target_model, is_actionable=is_actionable)
         reserve_modelfile = 2400 if target_model.startswith("kam:") else 0
         trimmed_messages = self._trim_messages_to_budget(
             messages,
-            max_context_tokens=self.DEFAULT_NUM_CTX,
+            max_context_tokens=int(model_opts.get("num_ctx", self.DEFAULT_NUM_CTX)),
             reserve_output_tokens=2048,
             reserve_modelfile_tokens=reserve_modelfile,
         )
@@ -855,7 +1121,7 @@ class UniversalLLMClient:
                 "messages": trimmed_messages,
                 "stream": True,
                 "keep_alive": "30m",
-                "options": self._get_model_options(target_model, is_actionable=is_actionable),
+                "options": model_opts,
             }
         ).encode("utf-8")
 
@@ -971,10 +1237,15 @@ class UniversalLLMClient:
 
         agent_obs_text = "\n".join(agent_badges) if agent_badges else None
         clean_query, attached_file_context = self._extract_attached_files_context(user_prompt)
+        images_with_mime = self._extract_attached_images_with_mime(user_prompt)
+        images_b64 = [b64 for _, b64 in images_with_mime]
         grounded_fact = None if agent_obs_text else self.knowledge.query(clean_query)
         episodic_memories = self._retrieve_episodic_memories(clean_query, top_k=3)
+        persona_directive = self._get_persona_directive()
 
         system_instruction = BASE_SYSTEM_PROMPT + "\n" + KamAutonomousAgent.get_agent_tool_instructions()
+        if persona_directive:
+            system_instruction += f"\n\n{persona_directive}\n"
         if agent_obs_text:
             system_instruction += f"\n\n[BİLGİSAYARDA İCRA EDİLEN GERÇEK İŞLEM SONUCU]:\n{agent_obs_text}\n"
         if attached_file_context:
@@ -1006,7 +1277,7 @@ class UniversalLLMClient:
             return
 
         if (self.active_backend == "gemini" or target_model.lower().startswith("gemini")) and self.gemini_api_key:
-            reply = self._call_gemini(user_prompt, system_instruction)
+            reply = self._call_gemini(user_prompt, system_instruction, images_with_mime=images_with_mime)
             if self._is_aborted(abort_event):
                 self._rollback_unanswered_user(user_prompt)
                 return
@@ -1029,13 +1300,17 @@ class UniversalLLMClient:
                     prior_history = list(self.conversation_history[:-1])
 
                 is_kam_model = target_model.startswith("kam:")
-                if is_kam_model and (grounded_fact or agent_obs_text or attached_file_context or episodic_memories):
+                if is_kam_model and (grounded_fact or agent_obs_text or attached_file_context or episodic_memories or persona_directive):
                     enriched_user = self._build_enriched_rag_prompt(
                         clean_query, grounded_fact, agent_obs_text,
                         episodic_memories=episodic_memories,
                         attached_file_context=attached_file_context,
+                        persona_directive=persona_directive,
                     )
-                    react_messages = prior_history + [{"role": "user", "content": enriched_user}]
+                    user_msg_obj: Dict[str, Any] = {"role": "user", "content": enriched_user}
+                    if images_b64:
+                        user_msg_obj["images"] = images_b64
+                    react_messages = prior_history + [user_msg_obj]
                 elif is_kam_model and is_actionable:
                     os_name = "Windows" if sys.platform == "win32" else sys.platform
                     desktop_path = getattr(self.agent, "desktop_dir", os.path.join(os.path.expanduser("~"), "Desktop"))
@@ -1057,23 +1332,30 @@ class UniversalLLMClient:
                         f"Kurallar: ASLA uydurma Linux yolu (/home/user/Desktop vb.) kullanma; doğrudan `DESKTOP` değişkenini kullan. "
                         f"Varsayım yapma, hemen icra et; çıktı sana geri verilecek. Düşünceni kısa tut ve Türkçe, net, kanıtlı nihai yanıt ver."
                     )
-                    react_messages = prior_history + [{"role": "user", "content": action_prompt}]
+                    user_msg_obj = {"role": "user", "content": action_prompt}
+                    if images_b64:
+                        user_msg_obj["images"] = images_b64
+                    react_messages = prior_history + [user_msg_obj]
                 elif is_kam_model:
                     if self.agent_enabled and prior_history:
                         desktop_path = getattr(self.agent, "desktop_dir", os.path.join(os.path.expanduser("~"), "Desktop"))
                         grounded_follow = (
-                            f"{user_prompt}\n\n"
+                            f"{clean_query}\n\n"
                             f"[YEREL HÜKÜMRANLIK HATIRLATMASI]: Sen bu Windows bilgisayarında tam yetkiyle yerel çalışıyorsun "
                             f"(Gerçek Masaüstü: {desktop_path}). ASLA 'bilgisayarındaki dosyalara erişemiyorum / sınırlarım nedeniyle göremiyorum' deme; "
                             f"kullanıcı dosya, klasör veya sistem soruyorsa hemen `<codeact>` veya `<tool_call>` ile gerçek sisteme bak ve Türkçe yanıtla."
                         )
-                        react_messages = prior_history + [{"role": "user", "content": grounded_follow}]
+                        user_msg_obj = {"role": "user", "content": grounded_follow}
                     else:
-                        react_messages = prior_history + [{"role": "user", "content": user_prompt}]
+                        user_msg_obj = {"role": "user", "content": clean_query}
+                    if images_b64:
+                        user_msg_obj["images"] = images_b64
+                    react_messages = prior_history + [user_msg_obj]
                 else:
-                    react_messages = [{"role": "system", "content": system_instruction}] + prior_history + [
-                        {"role": "user", "content": user_prompt}
-                    ]
+                    user_msg_obj = {"role": "user", "content": clean_query}
+                    if images_b64:
+                        user_msg_obj["images"] = images_b64
+                    react_messages = [{"role": "system", "content": system_instruction}] + prior_history + [user_msg_obj]
 
                 max_react_steps = self.MAX_REACT_STEPS if (self.agent_enabled and not agent_obs_text) else 1
                 all_reply_parts: List[str] = []
@@ -1322,12 +1604,17 @@ class UniversalLLMClient:
         header_badge = "\n".join(p for p in (council_badge, mem_badge) if p) or None
         prefix_block = "\n".join(p for p in (council_badge, mem_badge, agent_obs_text) if p) or None
 
-        # RAG Grounding + Uzun Süreli Epizodik Bellek + Ekli Dosya Bağlamı
+        # RAG Grounding + Uzun Süreli Epizodik Bellek + Ekli Dosya/Görsel Bağlamı + Persona
         clean_query, attached_file_context = self._extract_attached_files_context(user_prompt)
+        images_with_mime = self._extract_attached_images_with_mime(user_prompt)
+        images_b64 = [b64 for _, b64 in images_with_mime]
         grounded_fact = None if agent_obs_text else self.knowledge.query(clean_query)
         episodic_memories = self._retrieve_episodic_memories(clean_query, top_k=3)
+        persona_directive = self._get_persona_directive()
 
         system_instruction = BASE_SYSTEM_PROMPT + "\n" + KamAutonomousAgent.get_agent_tool_instructions()
+        if persona_directive:
+            system_instruction += f"\n\n{persona_directive}\n"
         if agent_obs_text:
             system_instruction += f"\n\n[BİLGİSAYARDA İCRA EDİLEN GERÇEK İŞLEM SONUCU]:\n{agent_obs_text}\n"
         if attached_file_context:
@@ -1369,7 +1656,7 @@ class UniversalLLMClient:
 
         # 1. Gemini Modu (Eğer seçilmişse ve key varsa)
         if (self.active_backend == "gemini" or target_model.lower().startswith("gemini")) and self.gemini_api_key:
-            reply = self._call_gemini(user_prompt, system_instruction)
+            reply = self._call_gemini(user_prompt, system_instruction, images_with_mime=images_with_mime)
             if reply:
                 reply = self._finalize_agent_reply(reply, prefix_block)
                 self._append_history("assistant", reply)
@@ -1385,6 +1672,8 @@ class UniversalLLMClient:
                 grounded_fact=grounded_fact,
                 episodic_memories=episodic_memories,
                 attached_file_context=attached_file_context,
+                images_b64=images_b64,
+                persona_directive=persona_directive,
             )
             if reply:
                 reply = self._finalize_agent_reply(reply, prefix_block)
@@ -1438,6 +1727,8 @@ class UniversalLLMClient:
         grounded_fact: Optional[str] = None,
         episodic_memories: Optional[List[str]] = None,
         attached_file_context: Optional[str] = None,
+        images_b64: Optional[List[str]] = None,
+        persona_directive: Optional[str] = None,
     ) -> Optional[str]:
         try:
             url = f"{self.ollama_url}/api/chat"
@@ -1446,10 +1737,14 @@ class UniversalLLMClient:
             clean_query = user_prompt
             if attached_file_context is None:
                 clean_query, attached_file_context = self._extract_attached_files_context(user_prompt)
+            if images_b64 is None:
+                images_b64 = self._extract_attached_images_b64(user_prompt)
             if grounded_fact is None and not agent_obs_text:
                 grounded_fact = self.knowledge.query(clean_query)
             if episodic_memories is None:
                 episodic_memories = self._retrieve_episodic_memories(clean_query, top_k=3)
+            if persona_directive is None:
+                persona_directive = self._get_persona_directive()
 
             with self._lock:
                 prior_history = list(self.conversation_history[:-1])
@@ -1457,25 +1752,34 @@ class UniversalLLMClient:
             # Özel derlenmiş kam:* modellerinde Modelfile içindeki SYSTEM ve MESSAGE few-shot örneklerini korumak için
             # system rolünü ezmeden, doğrulanmış RAG, epizodik bellek, ekli dosya veya ajan icra sonucunu kullanıcı bağlamına ekle:
             is_kam_model = target_model.startswith("kam:")
-            if is_kam_model and (grounded_fact or agent_obs_text or attached_file_context or episodic_memories):
+            if is_kam_model and (grounded_fact or agent_obs_text or attached_file_context or episodic_memories or persona_directive):
                 enriched_user = self._build_enriched_rag_prompt(
                     clean_query,
                     grounded_fact,
                     agent_obs_text,
                     episodic_memories=episodic_memories,
                     attached_file_context=attached_file_context,
+                    persona_directive=persona_directive,
                 )
-                raw_messages = prior_history + [{"role": "user", "content": enriched_user}]
+                user_msg_obj: Dict[str, Any] = {"role": "user", "content": enriched_user}
+                if images_b64:
+                    user_msg_obj["images"] = images_b64
+                raw_messages = prior_history + [user_msg_obj]
             elif is_kam_model:
-                raw_messages = prior_history + [{"role": "user", "content": user_prompt}]
+                user_msg_obj = {"role": "user", "content": clean_query}
+                if images_b64:
+                    user_msg_obj["images"] = images_b64
+                raw_messages = prior_history + [user_msg_obj]
             else:
-                raw_messages = [{"role": "system", "content": system_instruction}] + prior_history + [
-                    {"role": "user", "content": user_prompt}
-                ]
+                user_msg_obj = {"role": "user", "content": clean_query}
+                if images_b64:
+                    user_msg_obj["images"] = images_b64
+                raw_messages = [{"role": "system", "content": system_instruction}] + prior_history + [user_msg_obj]
 
+            model_opts = self._get_model_options(target_model, is_actionable=False)
             trimmed_messages = self._trim_messages_to_budget(
                 raw_messages,
-                max_context_tokens=self.DEFAULT_NUM_CTX,
+                max_context_tokens=int(model_opts.get("num_ctx", self.DEFAULT_NUM_CTX)),
                 reserve_output_tokens=2048,
                 reserve_modelfile_tokens=2400 if is_kam_model else 0,
             )
@@ -1486,7 +1790,7 @@ class UniversalLLMClient:
                     "messages": trimmed_messages,
                     "stream": False,
                     "keep_alive": "30m",
-                    "options": self._get_model_options(target_model, is_actionable=False),
+                    "options": model_opts,
                 }
             ).encode("utf-8")
 
@@ -1508,10 +1812,17 @@ class UniversalLLMClient:
             print(f"[OLLAMA HATA] {e}", file=sys.stderr)
         return None
 
-    def _call_gemini(self, user_prompt: str, system_instruction: str) -> Optional[str]:
+    def _call_gemini(
+        self,
+        user_prompt: str,
+        system_instruction: str,
+        images_with_mime: Optional[List[Tuple[str, str]]] = None,
+    ) -> Optional[str]:
         try:
             model_name = self._current_model if "gemini" in self._current_model.lower() else "gemini-1.5-flash"
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.gemini_api_key}"
+            if images_with_mime is None:
+                images_with_mime = self._extract_attached_images_with_mime(user_prompt)
             with self._lock:
                 raw_history = list(self.conversation_history)
             trimmed = self._trim_messages_to_budget(
@@ -1520,9 +1831,18 @@ class UniversalLLMClient:
                 reserve_output_tokens=2048,
             )
             contents = []
-            for msg in trimmed:
+            last_user_idx = -1
+            for idx, msg in enumerate(trimmed):
                 role = "user" if msg.get("role") == "user" else "model"
+                if role == "user":
+                    last_user_idx = idx
                 contents.append({"role": role, "parts": [{"text": msg.get("content", "")}]})
+
+            if images_with_mime and last_user_idx >= 0:
+                for mime_type, b64_data in images_with_mime:
+                    contents[last_user_idx]["parts"].append(
+                        {"inlineData": {"mimeType": mime_type, "data": b64_data}}
+                    )
 
             payload = json.dumps(
                 {

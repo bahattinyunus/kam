@@ -3,8 +3,11 @@ import re
 import sys
 import copy
 import json
+import math
 import time
 import uuid
+import base64
+import binascii
 import inspect
 import threading
 import subprocess
@@ -44,8 +47,34 @@ from .audit_engine import KamAuditEngine, KamSystemDoctor
 
 
 MAX_POST_BODY_BYTES = 10 * 1024 * 1024  # 10 MB safety limit
-MAX_UPLOAD_BYTES = 2 * 1024 * 1024  # 2 MB file upload limit
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024  # 2 MB text file upload limit
+MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB decoded image upload limit
+MAX_IMAGE_B64_CHARS = 7 * 1024 * 1024  # ~5.25 MB raw upper bound in base64
+_ALLOWED_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+_FALLBACK_PERSONAS = {
+    "sovereign": {
+        "key": "sovereign",
+        "name": "Başbuğ Komuta",
+        "description": "Egemen bilişsel lider, stratejik muhakeme ve vakur Türkçe üslubu",
+    },
+    "engineer": {
+        "key": "engineer",
+        "name": "Başmühendis",
+        "description": "C++20, Python, sistem mimarisi ve keskin mühendislik odağı",
+    },
+    "secops": {
+        "key": "secops",
+        "name": "Siber Güvenlik & Denetim",
+        "description": "Tehdit analizi, güvenlik sertleştirme ve denetim odağı",
+    },
+    "minimal": {
+        "key": "minimal",
+        "name": "Yalın & Net",
+        "description": "Kısa, doğrudan ve süssüz teknik yanıtlar",
+    },
+}
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 _DATA_DIR = os.path.join(_REPO_ROOT, "data")
@@ -106,6 +135,59 @@ def _sanitize_upload_filename(raw_name: str):
         return None, "Reserved OS device name is not allowed"
 
     return safe, None
+
+
+def _validate_image_magic_bytes(raw_bytes: bytes, ext: str) -> bool:
+    """Verify binary header matches the declared image extension (.png/.jpg/.jpeg/.webp)."""
+    if not raw_bytes:
+        return False
+    ext_l = ext.lower()
+    if ext_l == ".png":
+        return raw_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext_l in (".jpg", ".jpeg"):
+        return raw_bytes.startswith(b"\xff\xd8\xff")
+    if ext_l == ".webp":
+        return len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"
+    return False
+
+
+def _decode_and_validate_image_b64(raw_b64, ext: str):
+    """Decode base64 image payload and enforce size & magic-byte checks.
+    Returns (raw_bytes, err_status, err_msg).
+    """
+    if ext.lower() not in _ALLOWED_IMAGE_EXTS:
+        return None, 400, "Unsupported image extension; allowed: .png, .jpg, .jpeg, .webp"
+
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        return None, 400, "'content_base64' must be a non-empty string"
+
+    cleaned = raw_b64.strip()
+    if cleaned.startswith("data:"):
+        if not cleaned.lower().startswith("data:image/") or ";base64," not in cleaned:
+            return None, 400, "Invalid image data URI format"
+        cleaned = cleaned.split(";base64,", 1)[1]
+
+    # Strip embedded whitespace/newlines that some base64 encoders insert
+    cleaned = re.sub(r"\s+", "", cleaned)
+    if not cleaned:
+        return None, 400, "'content_base64' must contain base64 data"
+    if len(cleaned) > MAX_IMAGE_B64_CHARS:
+        return None, 413, f"Image exceeds {MAX_IMAGE_UPLOAD_BYTES} bytes (5 MB) limit"
+
+    try:
+        raw_bytes = base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError):
+        return None, 400, "Invalid base64 image payload"
+
+    if not raw_bytes:
+        return None, 400, "Decoded image payload is empty"
+    if len(raw_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+        return None, 413, f"Image exceeds {MAX_IMAGE_UPLOAD_BYTES} bytes (5 MB) limit"
+
+    if not _validate_image_magic_bytes(raw_bytes, ext):
+        return None, 400, f"Invalid image binary: magic bytes do not match '{ext}'"
+
+    return raw_bytes, None, None
 
 
 class _SessionStore:
@@ -554,7 +636,7 @@ class KamWebHandler(SimpleHTTPRequestHandler):
     workflow_engine = None
     audit_engine = None
     _fallback_scheduler = None
-    _init_lock = threading.Lock()
+    _init_lock = threading.RLock()
     _memory_lock = threading.RLock()
     _schedule_lock = threading.RLock()
     _host_stats = _HostStatsCache()
@@ -989,7 +1071,50 @@ class KamWebHandler(SimpleHTTPRequestHandler):
             self._send_json({"total": len(tasks), "schedules": tasks})
             return
 
+        elif route == "/api/plugins":
+            plugins = self._get_plugins_list(reload_first=False)
+            self._send_json({"total": len(plugins), "plugins": plugins})
+            return
+
+        elif route == "/api/personas":
+            self._send_json(self._get_personas_payload())
+            return
+
         super().do_GET()
+
+    def _get_plugins_list(self, reload_first: bool = False) -> list:
+        agent = getattr(KamWebHandler.llm_client, "agent", None)
+        pm = getattr(agent, "plugin_manager", None)
+        if pm is None:
+            return []
+        try:
+            items = pm.reload() if reload_first and hasattr(pm, "reload") else pm.list_plugins()
+            return items if isinstance(items, list) else []
+        except Exception:
+            return []
+
+    def _get_personas_payload(self) -> dict:
+        client = KamWebHandler.llm_client
+        if client is not None and hasattr(client, "list_personas") and hasattr(client, "get_active_persona"):
+            try:
+                raw_personas = client.list_personas()
+                active = client.get_active_persona()
+                if isinstance(active, dict):
+                    active = active.get("key") or active.get("id") or "sovereign"
+                if isinstance(raw_personas, dict):
+                    personas = [
+                        {"key": k, **(v if isinstance(v, dict) else {"name": str(v)})}
+                        for k, v in raw_personas.items()
+                    ]
+                elif isinstance(raw_personas, list):
+                    personas = raw_personas
+                else:
+                    personas = list(_FALLBACK_PERSONAS.values())
+                return {"active": str(active or "sovereign"), "personas": personas}
+            except Exception:
+                pass
+        active = str(getattr(client, "active_persona", "sovereign") or "sovereign")
+        return {"active": active, "personas": list(_FALLBACK_PERSONAS.values())}
 
     def _get_memory_file_path(self) -> str:
         agent = getattr(KamWebHandler.llm_client, "agent", None)
@@ -1376,11 +1501,49 @@ class KamWebHandler(SimpleHTTPRequestHandler):
 
         elif route == "/api/upload":
             raw_filename = body.get("filename")
-            content = body.get("content")
             safe_name, name_err = _sanitize_upload_filename(raw_filename)
             if name_err is not None:
                 self._send_json({"error": name_err}, status=400)
                 return
+
+            is_b64_req = body.get("is_base64") is True or (
+                "content_base64" in body and "content" not in body
+            )
+
+            uploads_dir = os.path.realpath(KamWebHandler.uploads_dir)
+            os.makedirs(uploads_dir, exist_ok=True)
+            dest_path = os.path.realpath(os.path.join(uploads_dir, safe_name))
+            if not dest_path.startswith(uploads_dir + os.sep):
+                self._send_json({"error": "Invalid upload destination path"}, status=400)
+                return
+
+            if is_b64_req:
+                ext = os.path.splitext(safe_name)[1].lower()
+                raw_bytes, img_status, img_err = _decode_and_validate_image_b64(
+                    body.get("content_base64"), ext
+                )
+                if img_status is not None:
+                    self._send_json({"error": img_err}, status=img_status)
+                    return
+
+                try:
+                    with open(dest_path, "wb") as fh:
+                        fh.write(raw_bytes)
+                except OSError as exc:
+                    self._send_json({"error": f"Failed to save uploaded image: {exc}"}, status=500)
+                    return
+
+                rel_path = f"data/uploads/{safe_name}"
+                self._send_json({
+                    "status": "ok",
+                    "filename": safe_name,
+                    "path": rel_path,
+                    "size_bytes": len(raw_bytes),
+                    "is_image": True,
+                })
+                return
+
+            content = body.get("content")
             if not isinstance(content, str):
                 self._send_json({"error": "'content' must be a string"}, status=400)
                 return
@@ -1391,13 +1554,6 @@ class KamWebHandler(SimpleHTTPRequestHandler):
                     {"error": f"File content exceeds {MAX_UPLOAD_BYTES} bytes (2 MB) limit"},
                     status=413,
                 )
-                return
-
-            uploads_dir = os.path.realpath(KamWebHandler.uploads_dir)
-            os.makedirs(uploads_dir, exist_ok=True)
-            dest_path = os.path.realpath(os.path.join(uploads_dir, safe_name))
-            if not dest_path.startswith(uploads_dir + os.sep):
-                self._send_json({"error": "Invalid upload destination path"}, status=400)
                 return
 
             try:
@@ -1414,6 +1570,53 @@ class KamWebHandler(SimpleHTTPRequestHandler):
                 "path": rel_path,
                 "size_bytes": len(encoded),
                 "preview": content[:300],
+                "is_image": False,
+            })
+            return
+
+        elif route == "/api/plugins/reload":
+            plugins = self._get_plugins_list(reload_first=True)
+            self._send_json({
+                "status": "ok",
+                "total": len(plugins),
+                "plugins": plugins,
+            })
+            return
+
+        elif route == "/api/personas":
+            raw_persona = body.get("persona")
+            if not isinstance(raw_persona, str) or not raw_persona.strip():
+                self._send_json({"error": "'persona' must be a non-empty string"}, status=400)
+                return
+            persona_key = raw_persona.strip().lower()
+            client = KamWebHandler.llm_client
+            if client is not None and hasattr(client, "set_persona"):
+                try:
+                    res = client.set_persona(persona_key)
+                    if res is False:
+                        self._send_json({"error": f"Unknown persona '{persona_key}'"}, status=400)
+                        return
+                except (ValueError, KeyError) as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                    return
+            else:
+                if persona_key not in _FALLBACK_PERSONAS:
+                    self._send_json(
+                        {
+                            "error": f"Unknown persona '{persona_key}'",
+                            "available": list(_FALLBACK_PERSONAS.keys()),
+                        },
+                        status=400,
+                    )
+                    return
+                if client is not None:
+                    client.active_persona = persona_key
+
+            payload = self._get_personas_payload()
+            self._send_json({
+                "status": "ok",
+                "persona": payload["active"],
+                **payload,
             })
             return
 
@@ -1547,8 +1750,8 @@ class KamWebHandler(SimpleHTTPRequestHandler):
                 if isinstance(val, bool):
                     raise ValueError(f"'{field_name}' must be a number >= 1")
                 num = float(val)
-                if num < 1:
-                    raise ValueError(f"'{field_name}' must be >= 1")
+                if not math.isfinite(num) or num < 1:
+                    raise ValueError(f"'{field_name}' must be a finite number >= 1")
                 return num
 
             try:

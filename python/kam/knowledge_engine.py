@@ -65,8 +65,9 @@ class LocalKnowledgeEngine:
         "top2", "imu", "ode", "tau", "lnn", "cpp", "tr", "yarar", "ne",
     }
 
-    # Bilgisayar kullanımı, gerçek zamanlı sorgu veya kod yazma emirlerini yakalayan koruma kalıpları
+    # Bilgisayar kullanımı, multimodal görsel analizi, gerçek zamanlı sorgu veya kod yazma emirlerini yakalayan koruma kalıpları
     _ACTION_OR_REALTIME_PATTERNS = (
+        re.compile(r"\b(?:ekli gorsel|ekli dosya|gorseli analiz|resmi analiz|gorselde ne|resimde ne|analyze this image|describe this image|what is in this image)\b"),
         re.compile(r"\b(?:saat kac|what time|bugun hava|hava durumu|weather|trafik durumu|motor yagi)\b"),
         re.compile(r"\b(?:ekran goruntusu|masaustu\w*|klasor\w*|dosya\w*|disk alani\w*|yerel disk|guvenlik duvari\w*|tarayici\w*|chrome|firefox|notepad|powershell|terminal|ram kullanimi|cpu kullanimi)\b"),
         re.compile(r"\b(?:olustur\w*|listele\w*|kaydet\w*|tikla\w*|kopyala\w*|tasi\w*|sil\w*|kapat\w*|baslat\w*|calistir\w*|kontrol et\w*|denetle\w*|onerir\w*|oneri\w*)\b"),

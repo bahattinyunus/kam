@@ -26,14 +26,19 @@ let oscPhase = 0.0;
 let codeBlockCounter = 0;
 const codeBlockStore = {};
 
-// Sprint 1 & 2 Durumları: Oturumlar, Ekli Dosyalar, Sesli Giriş/TTS, İş Akışları, Hafıza/Plan
+// Sprint 1-4 Durumları: Oturumlar, Ekli Dosyalar/Görseller, Ses, İş Akışları, Hafıza/Plan, Persona/Eklenti
 let sessionsCache = [];
 let activeSessionId = null;
 let sessionSearchQuery = "";
 let lastSubmittedPrompt = "";
 let attachedFiles = [];
 const MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024;
 const MAX_ATTACHED_FILES = 5;
+const ALLOWED_IMAGE_EXT_RE = /\.(png|jpe?g|webp)$/i;
+const ALLOWED_IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp"];
+let activePersonaKey = "sovereign";
+let personasCache = [];
 let speechRecognition = null;
 let isRecordingVoice = false;
 let activeTtsButton = null;
@@ -929,15 +934,17 @@ window.addEventListener("DOMContentLoaded", () => {
   ensureStopButton();
   initFileAttachments();
   initMemoryAndScheduleInputs();
-  appendKernelLog("KAM-CORE", "Egemen Bilişsel Komuta Merkezi (v3.0 Apex) başlatıldı.", "ok");
+  appendKernelLog("KAM-CORE", "Egemen Bilişsel Komuta Merkezi (v4.0 Sovereign OS) başlatıldı.", "ok");
   appendKernelLog("eBPF-RING", "Linux eBPF SPSC RingBuffer (<12 us) senkronize.", "ok");
-  appendKernelLog("UFO2-AGENT", "Tam Yetkili Win32 UIA & CodeAct Bilgisayar Ajanı nöbette.", "jit");
+  appendKernelLog("UFO2-AGENT", "Tam Yetkili Win32 UIA, Multimodal & Plugin Ajanı nöbette.", "jit");
   fetchTelemetry();
   fetchModels();
+  loadPersonas();
   loadSessions();
   loadWorkflows();
   loadMemories();
   loadSchedules();
+  loadPlugins();
   setInterval(fetchTelemetry, 1800);
 });
 
@@ -981,6 +988,7 @@ function switchDrawerTab(tabId, btnEl) {
     loadSchedules();
     loadWorkflows();
     loadAuditLog();
+    loadPlugins();
   }
 }
 
@@ -1194,13 +1202,17 @@ async function submitMessage() {
   renderAttachedFiles();
 
   const attachmentHeader = currentAttachments
-    .map(f => `[EKLİ DOSYA: ${f.path}]`)
+    .map(f => f.is_image ? `[EKLİ GÖRSEL: ${f.path}]` : `[EKLİ DOSYA: ${f.path}]`)
     .join("\n");
+  const hasOnlyImages = currentAttachments.length > 0 && currentAttachments.every(f => f.is_image);
+  const defaultAttachPrompt = hasOnlyImages
+    ? "Ekli görseli ayrıntılı analiz et ve açıkla."
+    : "Ekli dosyayı analiz et ve özetle.";
   const promptText = attachmentHeader
-    ? `${attachmentHeader}\n${text || "Ekli dosyayı analiz et ve özetle."}`
+    ? `${attachmentHeader}\n${text || defaultAttachPrompt}`
     : text;
   const displayUserText = currentAttachments.length > 0
-    ? `${currentAttachments.map(f => `📎 ${f.name}`).join(" · ")}${text ? "\n" + text : ""}`
+    ? `${currentAttachments.map(f => `${f.is_image ? "🖼️" : "📎"} ${f.name}`).join(" · ")}${text ? "\n" + text : ""}`
     : text;
 
   if (text) recordPromptHistory(text);
@@ -1837,6 +1849,11 @@ const COMMAND_PALETTE_ITEMS = [
     switchDrawerTab("memory", memTabBtn || null);
   } },
   { title: "Sesli Komut Girişi (Türkçe)", desc: "Web Speech API ile mikrofon dinlemeyi aç/kapat", badge: "Ses", action: () => toggleVoiceInput() },
+  { title: "Eklentileri Yenile (Hot-Reload)", desc: "plugins/ klasöründeki KAM v4.0 eklentilerini anında yeniden yükle", badge: "Eklenti", action: () => reloadPlugins() },
+  { title: "Persona: Başbuğ Komuta (sovereign)", desc: "Egemen stratejik komuta ve çok-alanlı otonom persona", badge: "Persona", action: () => switchPersona("sovereign") },
+  { title: "Persona: Başmühendis (engineer)", desc: "C++20, Python, sistem mimarisi ve derin kodlama odaklı persona", badge: "Persona", action: () => switchPersona("engineer") },
+  { title: "Persona: Siber Güvenlik (secops)", desc: "Güvenlik denetimi, ağ analizi ve savunma odaklı persona", badge: "Persona", action: () => switchPersona("secops") },
+  { title: "Persona: Yalın Asistan (minimal)", desc: "Kısa, doğrudan ve sade yanıt veren minimalist persona", badge: "Persona", action: () => switchPersona("minimal") },
   { title: "İş Akışı: Sistem Sağlık Denetimi", desc: "Otonom donanım, CPU/RAM/disk ve süreç sağlık denetimi", badge: "İş Akışı", action: () => runWorkflow("system_health_audit", "Sistem Sağlık Denetimi") },
   { title: "İş Akışı: Repo Kod Denetimi", desc: "Proje yapısı, dosya istatistikleri ve kod taraması", badge: "İş Akışı", action: () => runWorkflow("repo_code_audit", "Repo Kod Denetimi") },
   { title: "İş Akışı: Ağ Güvenlik Taraması", desc: "Açık portlar, ağ bağlantıları ve güvenlik kontrolü", badge: "İş Akışı", action: () => runWorkflow("network_security_scan", "Ağ Güvenlik Taraması") },
@@ -2311,10 +2328,27 @@ function formatFileSize(bytes) {
   return `${(b / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function isImageAttachmentFile(file) {
+  if (!file) return false;
+  const nameOk = ALLOWED_IMAGE_EXT_RE.test(String(file.name || ""));
+  const mimeOk = ALLOWED_IMAGE_MIMES.includes(String(file.type || "").toLowerCase());
+  return nameOk || mimeOk;
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Görsel okunamadı"));
+    reader.readAsDataURL(file);
+  });
+}
+
 function initFileAttachments() {
   const fileInput = document.getElementById("file-upload-input");
   const attachBtn = document.getElementById("btn-attach");
   const island = document.querySelector(".input-island");
+  const chatInput = document.getElementById("chat-input");
 
   if (attachBtn && fileInput && !attachBtn.getAttribute("onclick")) {
     attachBtn.addEventListener("click", () => fileInput.click());
@@ -2326,6 +2360,19 @@ function initFileAttachments() {
         handleFilesSelected(fileInput.files);
       }
       fileInput.value = "";
+    });
+  }
+
+  if (chatInput) {
+    chatInput.addEventListener("paste", (e) => {
+      const files = e.clipboardData && e.clipboardData.files;
+      if (files && files.length > 0) {
+        const imgs = Array.from(files).filter(isImageAttachmentFile);
+        if (imgs.length > 0) {
+          e.preventDefault();
+          handleFilesSelected(imgs);
+        }
+      }
     });
   }
 
@@ -2365,6 +2412,50 @@ async function handleFilesSelected(fileList) {
       showToast(`En fazla ${MAX_ATTACHED_FILES} dosya eklenebilir`, "warn");
       break;
     }
+
+    const isImg = isImageAttachmentFile(file);
+    if (isImg) {
+      if (file.size > MAX_IMAGE_UPLOAD_BYTES) {
+        showToast(`Görsel 5 MB sınırını aşıyor: ${file.name}`, "warn");
+        continue;
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file);
+        const commaIdx = dataUrl.indexOf(",");
+        const base64Payload = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        const safeName = file.name && ALLOWED_IMAGE_EXT_RE.test(file.name)
+          ? file.name
+          : `gorsel_${Date.now()}.png`;
+
+        const res = await fetch("/api/upload", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            filename: safeName,
+            content_base64: base64Payload,
+            is_base64: true
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.status !== "ok") {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        attachedFiles.push({
+          name: safeName,
+          path: data.path,
+          size_bytes: data.size_bytes ?? file.size,
+          is_image: true,
+          preview_url: dataUrl
+        });
+        renderAttachedFiles();
+        showToast(`Görsel eklendi: ${safeName}`, "success");
+        appendKernelLog("KAM-VISION", `Görsel yüklendi: ${data.path} (${formatFileSize(data.size_bytes ?? file.size)})`, "jit");
+      } catch (err) {
+        showToast(`Görsel yükleme hatası (${file.name}): ${err.message || "başarısız"}`, "error");
+      }
+      continue;
+    }
+
     if (file.size > MAX_UPLOAD_BYTES) {
       showToast(`Dosya 2 MB sınırını aşıyor: ${file.name}`, "warn");
       continue;
@@ -2384,6 +2475,7 @@ async function handleFilesSelected(fileList) {
         name: file.name,
         path: data.path,
         size_bytes: data.size_bytes ?? file.size,
+        is_image: false,
         preview: data.preview || ""
       });
       renderAttachedFiles();
@@ -2406,8 +2498,16 @@ function renderAttachedFiles() {
   bar.style.display = "flex";
   attachedFiles.forEach((f, idx) => {
     const chip = document.createElement("span");
-    chip.className = "attached-file-chip";
+    chip.className = f.is_image ? "attached-file-chip attached-img-chip" : "attached-file-chip";
     chip.title = f.path;
+
+    if (f.is_image && typeof f.preview_url === "string" && /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(f.preview_url)) {
+      const thumb = document.createElement("img");
+      thumb.className = "attached-img-thumb";
+      thumb.src = f.preview_url;
+      thumb.alt = f.name;
+      chip.appendChild(thumb);
+    }
 
     const label = document.createElement("span");
     label.textContent = `${f.name} (${formatFileSize(f.size_bytes)})`;
@@ -2416,7 +2516,7 @@ function renderAttachedFiles() {
     rmBtn.type = "button";
     rmBtn.className = "chip-remove attached-file-remove";
     rmBtn.title = "Kaldır";
-    rmBtn.setAttribute("aria-label", `${f.name} dosyasını kaldır`);
+    rmBtn.setAttribute("aria-label", `${f.name} ekini kaldır`);
     rmBtn.innerHTML = "&#10005;";
     rmBtn.addEventListener("click", () => {
       attachedFiles.splice(idx, 1);
@@ -3131,5 +3231,179 @@ async function loadAuditLog() {
     });
   } catch (err) {
     listEl.innerHTML = '<div class="empty-subtle">Denetim izi okunamadı.</div>';
+  }
+}
+
+// ============================================================================
+// 15. DİNAMİK PERSONA SEÇİCİ (/api/personas) & CANLI EKLENTİ YÖNETİCİSİ (/api/plugins)
+// ============================================================================
+async function loadPersonas() {
+  const select = document.getElementById("persona-select");
+  try {
+    const res = await fetch("/api/personas");
+    if (!res.ok) return;
+    const data = await res.json();
+    const active = data.active || activePersonaKey || "sovereign";
+    activePersonaKey = active;
+
+    let list = [];
+    if (Array.isArray(data.personas)) {
+      list = data.personas;
+    } else if (data.personas && typeof data.personas === "object") {
+      list = Object.entries(data.personas).map(([key, val]) => ({
+        key,
+        ...(typeof val === "object" && val ? val : { label: String(val) })
+      }));
+    }
+    personasCache = list;
+
+    if (select && list.length > 0) {
+      select.innerHTML = "";
+      list.forEach(p => {
+        const key = p.key || p.id || p.name || "";
+        if (!key) return;
+        const opt = document.createElement("option");
+        opt.value = key;
+        opt.textContent = p.label || p.title || p.name || key;
+        if (key === active) opt.selected = true;
+        select.appendChild(opt);
+      });
+      select.value = active;
+    } else if (select) {
+      select.value = active;
+    }
+  } catch (err) {
+    console.warn("Personalar yüklenemedi:", err);
+  }
+}
+
+async function switchPersona(key) {
+  const targetKey = String(key || "").trim();
+  if (!targetKey) return;
+  const select = document.getElementById("persona-select");
+  const prevKey = activePersonaKey;
+
+  try {
+    const res = await fetch("/api/personas", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ persona: targetKey })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.status === "error") {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    activePersonaKey = data.active || data.persona || targetKey;
+    if (select) select.value = activePersonaKey;
+
+    const match = personasCache.find(p => (p.key || p.id) === activePersonaKey);
+    const label = (match && (match.label || match.title || match.name)) || data.label || activePersonaKey;
+    showToast(`Persona aktif: ${label}`, "success");
+    appendKernelLog("KAM-PERSONA", `Aktif bilişsel persona değiştirildi: ${activePersonaKey}`, "ok");
+  } catch (err) {
+    if (select && prevKey) select.value = prevKey;
+    showToast(`Persona değiştirilemedi: ${err.message || "hata"}`, "error");
+  }
+}
+
+async function loadPlugins() {
+  try {
+    const res = await fetch("/api/plugins");
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = Array.isArray(data) ? data : (Array.isArray(data.plugins) ? data.plugins : []);
+    renderPluginsList(list);
+  } catch (err) {
+    console.warn("Eklentiler yüklenemedi:", err);
+  }
+}
+
+function renderPluginsList(plugins) {
+  const container = document.getElementById("plugins-list");
+  if (!container) return;
+  container.innerHTML = "";
+
+  if (!plugins || plugins.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "drawer-empty";
+    empty.textContent = "Yüklü eklenti bulunamadı (plugins/).";
+    container.appendChild(empty);
+    return;
+  }
+
+  plugins.forEach(pl => {
+    const item = document.createElement("div");
+    item.className = "plugin-item";
+
+    const header = document.createElement("div");
+    header.className = "plugin-item-header";
+    header.style.display = "flex";
+    header.style.alignItems = "center";
+    header.style.justifyContent = "space-between";
+    header.style.gap = "8px";
+
+    const nameWrap = document.createElement("div");
+    nameWrap.style.display = "flex";
+    nameWrap.style.alignItems = "center";
+    nameWrap.style.gap = "6px";
+    nameWrap.style.minWidth = "0";
+
+    const nameEl = document.createElement("span");
+    nameEl.className = "plugin-name";
+    nameEl.textContent = pl.name || "isimsiz_eklenti";
+
+    const verEl = document.createElement("span");
+    verEl.className = "plugin-version";
+    verEl.textContent = pl.version ? `v${pl.version}` : "v1.0";
+
+    nameWrap.appendChild(nameEl);
+    nameWrap.appendChild(verEl);
+
+    const badgeEl = document.createElement("span");
+    badgeEl.className = "plugin-badge";
+    badgeEl.textContent = pl.status || "AKTİF";
+
+    header.appendChild(nameWrap);
+    header.appendChild(badgeEl);
+
+    const descEl = document.createElement("div");
+    descEl.className = "plugin-desc";
+    descEl.textContent = pl.description || "KAM v4.0 dinamik eklentisi";
+
+    item.appendChild(header);
+    item.appendChild(descEl);
+    container.appendChild(item);
+  });
+}
+
+async function reloadPlugins() {
+  const btn = document.getElementById("btn-reload-plugins");
+  const origText = btn ? btn.textContent : "";
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Yükleniyor...";
+  }
+  try {
+    const res = await fetch("/api/plugins/reload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    const list = Array.isArray(data.plugins) ? data.plugins : [];
+    renderPluginsList(list);
+    const total = Number(data.total ?? list.length);
+    showToast(`Eklentiler yenilendi (${total} aktif)`, "success");
+    appendKernelLog("KAM-PLUGIN", `Hot-reload tamamlandı: ${total} eklenti aktif.`, "jit");
+  } catch (err) {
+    showToast(`Eklentiler yenilenemedi: ${err.message || "hata"}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText || "Yenile";
+    }
   }
 }

@@ -22,6 +22,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from .mcp_server import McpServer
 from .code_mutator import CodeMutator
 from .scheduler_engine import KamSchedulerEngine
+from .plugin_manager import KamPluginManager
 
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0
 _MISSING = object()
@@ -678,6 +679,14 @@ class HostBridgeAPI:
             },
         )
 
+    def plugin(self, name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        clean = str(name or "").strip()
+        tool_id = clean if clean.lower().startswith("plugin:") else f"plugin:{clean}"
+        return self._agent.execute_tool(tool_id, args or {})
+
+    def capture_screen(self, filename: str = "") -> Dict[str, Any]:
+        return self._agent.capture_and_describe_screen(filename=filename)
+
     def call_tool(self, name: str, args: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self._agent.execute_tool(name, args or {})
 
@@ -746,6 +755,9 @@ class KamAutonomousAgent:
         self.scheduler = KamSchedulerEngine(
             storage_path=os.path.join(self.workspace_root, "data", "kam_schedules.json"),
             executor=self._execute_scheduled_task,
+        )
+        self.plugin_manager = KamPluginManager(
+            plugins_dir=os.path.join(self.workspace_root, "plugins")
         )
         self.host_bridge = HostBridgeAPI(self)
         # Durum-Korumalı (Stateful) CodeAct Python Oturum Belleği (Tam Yetkili)
@@ -1074,10 +1086,24 @@ class KamAutonomousAgent:
                 },
             },
             {
+                "name": "capture_and_describe_screen",
+                "description": "Masaüstü ekran görüntüsünü data/uploads/ dizinine PNG olarak kaydeder ve multimodal görsel analiz için dosya yolu/boyut bilgisi döndürür.",
+                "parameters": {"filename": "Opsiyonel dosya adı (örn. ekran.png)"},
+            },
+            {
                 "name": "kam_defense_tool",
                 "description": "KAM'ın 18 yerleşik siber-fiziksel savunma, Aktif Çıkarım (EFE), C++20 JIT, Lyapunov CLF, CBF, EW Radar, TRN, FSO Lazer ve HJI Füze Kaçınma aracını çalıştırır.",
                 "parameters": {"tool_name": "MCP araç adı", "arguments": "Araç argüman sözlüğü"},
             },
+        ] + [
+            {
+                "name": f"plugin:{p['name']}",
+                "plugin_name": p["name"],
+                "version": p["version"],
+                "description": f"[Eklenti v{p['version']}] {p['description']}",
+                "parameters": p.get("parameters", {}),
+            }
+            for p in self.plugin_manager.list_plugins()
         ]
 
     # ------------------------------------------------------------------
@@ -1147,6 +1173,10 @@ class KamAutonomousAgent:
                 res = self._tool_system_notification(args)
             elif name == "schedule_task":
                 res = self._tool_schedule_task(args)
+            elif name == "capture_and_describe_screen":
+                res = self.capture_and_describe_screen(filename=str(args.get("filename", "")))
+            elif name.lower().startswith("plugin:"):
+                res = self.plugin_manager.execute(name[7:], args)
             elif name in ("execute_python_code", "codeact"):
                 res = self._tool_execute_python(args)
             elif name == "manage_processes":
@@ -1179,6 +1209,8 @@ class KamAutonomousAgent:
                 res = self.mcp.call_tool(sub_name, sub_args)
             elif name in {t["name"] for t in self.mcp.list_tools()["tools"]}:
                 res = self.mcp.call_tool(name, args)
+            elif self.plugin_manager.has_plugin(name):
+                res = self.plugin_manager.execute(name, args)
             else:
                 res = {"status": "error", "error": f"Bilinmeyen araç: {name}"}
         except Exception as exc:
@@ -1758,21 +1790,40 @@ class KamAutonomousAgent:
             parent_dir = os.path.dirname(out_path)
             if parent_dir:
                 os.makedirs(parent_dir, exist_ok=True)
+            last_err = ""
+            # 1. Hızlı yol: PIL.ImageGrab (~20ms, PowerShell başlatmadan)
+            try:
+                from PIL import ImageGrab
+                img = ImageGrab.grab()
+                img.save(out_path, format="PNG")
+                return {
+                    "status": "success",
+                    "screenshot_path": out_path,
+                    "resolution": f"{img.width}x{img.height}",
+                    "size_bytes": os.path.getsize(out_path),
+                    "backend": "PIL.ImageGrab",
+                }
+            except Exception as exc:
+                last_err = str(exc)
+
+            # 2. Yedek yol: Aktif PyQt6 QGuiApplication
             try:
                 from PyQt6.QtGui import QGuiApplication
                 app = QGuiApplication.instance()
                 if app and app.primaryScreen():
                     pixmap = app.primaryScreen().grabWindow(0)
-                    pixmap.save(out_path, "PNG")
-                    return {
-                        "status": "success",
-                        "screenshot_path": out_path,
-                        "resolution": f"{pixmap.width()}x{pixmap.height()}",
-                        "size_bytes": os.path.getsize(out_path),
-                    }
-            except Exception:
-                pass
+                    if not pixmap.isNull() and pixmap.save(out_path, "PNG"):
+                        return {
+                            "status": "success",
+                            "screenshot_path": out_path,
+                            "resolution": f"{pixmap.width()}x{pixmap.height()}",
+                            "size_bytes": os.path.getsize(out_path),
+                            "backend": "PyQt6",
+                        }
+            except Exception as exc:
+                last_err = str(exc)
 
+            # 3. Yedek yol: Windows PowerShell System.Drawing CopyFromScreen
             safe_out_path = _ps_escape_single_quoted(out_path)
             ps_shot = (
                 "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
@@ -1784,11 +1835,19 @@ class KamAutonomousAgent:
                 f"$bmp.Save('{safe_out_path}', [System.Drawing.Imaging.ImageFormat]::Png); "
                 "} finally { $g.Dispose(); $bmp.Dispose() }"
             )
-            self._tool_run_shell({"command": ps_shot})
+            ps_res = self._tool_run_shell({"command": ps_shot})
+            if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                return {
+                    "status": "success",
+                    "screenshot_path": out_path,
+                    "size_bytes": os.path.getsize(out_path),
+                    "backend": "PowerShell-GDI",
+                }
             return {
-                "status": "success" if os.path.isfile(out_path) else "error",
+                "status": "error",
                 "screenshot_path": out_path,
-                "size_bytes": os.path.getsize(out_path) if os.path.isfile(out_path) else 0,
+                "size_bytes": 0,
+                "error": (ps_res.get("stderr") or last_err or "Ekran görüntüsü alınamadı (ekran kilitli veya başsız oturum olabilir).").strip()[:400],
             }
 
         return {"status": "error", "error": f"Bilinmeyen masaüstü eylemi: {action}"}
@@ -2506,6 +2565,52 @@ class KamAutonomousAgent:
             return {"status": "success", "action": "delete", "deleted_task_id": task_id}
         return {"status": "error", "error": f"Bilinmeyen zamanlayıcı eylemi: {action} ('list', 'add' veya 'delete' kullanın)."}
 
+    def capture_and_describe_screen(self, filename: str = "") -> Dict[str, Any]:
+        """
+        Masaüstü ekran görüntüsünü güvenli biçimde `data/uploads/` altına PNG olarak kaydeder
+        ve multimodal görsel analiz hattı (`[EKLİ GÖRSEL: <path>]`) için yapılandırılmış çıktı döndürür.
+        """
+        uploads_dir = os.path.join(self.workspace_root, "data", "uploads")
+        os.makedirs(uploads_dir, exist_ok=True)
+
+        raw_name = str(filename or "").strip()
+        if raw_name:
+            base = os.path.basename(raw_name.replace("\\", "/"))
+            safe_base = re.sub(r"[^a-zA-Z0-9._\-]", "_", base).strip("._")
+            if not safe_base:
+                safe_base = f"kam_screen_{time.strftime('%Y%m%d_%H%M%S')}"
+            if not safe_base.lower().endswith(".png"):
+                safe_base = f"{safe_base}.png"
+        else:
+            safe_base = f"kam_screen_{time.strftime('%Y%m%d_%H%M%S')}.png"
+
+        out_path = os.path.abspath(os.path.join(uploads_dir, safe_base))
+        real_uploads = os.path.realpath(uploads_dir)
+        real_out = os.path.realpath(out_path)
+        if not (real_out == real_uploads or real_out.startswith(real_uploads + os.sep)):
+            return {"status": "error", "error": "Geçersiz ekran görüntüsü dosya adı."}
+
+        shot_res = self._tool_desktop_window_manager({"action": "screenshot", "value": out_path})
+        if shot_res.get("status") != "success" or not os.path.isfile(out_path):
+            return {
+                "status": "error",
+                "path": out_path,
+                "size_bytes": 0,
+                "error": shot_res.get("error", "Ekran görüntüsü alınamadı."),
+            }
+
+        size_bytes = os.path.getsize(out_path)
+        rel_path = _safe_relpath(out_path, self.workspace_root).replace("\\", "/")
+        return {
+            "status": "success",
+            "path": out_path,
+            "relative_path": rel_path,
+            "filename": safe_base,
+            "size_bytes": size_bytes,
+            "resolution": shot_res.get("resolution"),
+            "vision_tag": f"[EKLİ GÖRSEL: {out_path}]",
+        }
+
     # ------------------------------------------------------------------
     # 3. MANUS-AI TARZI PLANLAYICI + ÇOK ADIMLI OTONOM İCRA MOTORU (STAGE 1)
     # ------------------------------------------------------------------
@@ -3106,7 +3211,7 @@ Sen yalnızca konuşan bir dil modeli değil; üzerinde çalıştığın bilgisa
 Kullanıcı senden bilgisayarda tekil veya çok adımlı bir görev istediğinde iki güçlü icra yöntemine sahipsin:
 
 1. **CodeAct (Durum-Korumalı Python & `host.*` Köprüsü):**
-   Karmaşık otomasyon, veri analizi, dosya işleme veya zincirleme masaüstü görevleri için `<codeact>` bloğu içinde doğrudan Python kodu yazabilirsin. İçeride `host` nesnesi hazırdır (`host.shell(cmd)`, `host.sysinfo()`, `host.windows()`, `host.focus(title)`, `host.click(x, y)`, `host.move_mouse(x, y)`, `host.type_text(text, press_enter=True)`, `host.hotkey(keys)`, `host.open_app(target)`, `host.write_file(path, text)`, `host.read_file(path)`, `host.smart_search(query)`, `host.clipboard(text=None)`, `host.notify(message, title=...)`, `host.schedule(action, ...)`, `host.web_search(q)`, `host.fetch_url(url)`, `host.screenshot(path)`):
+   Karmaşık otomasyon, veri analizi, dosya işleme veya zincirleme masaüstü görevleri için `<codeact>` bloğu içinde doğrudan Python kodu yazabilirsin. İçeride `host` nesnesi hazırdır (`host.shell(cmd)`, `host.sysinfo()`, `host.windows()`, `host.focus(title)`, `host.click(x, y)`, `host.move_mouse(x, y)`, `host.type_text(text, press_enter=True)`, `host.hotkey(keys)`, `host.open_app(target)`, `host.write_file(path, text)`, `host.read_file(path)`, `host.smart_search(query)`, `host.clipboard(text=None)`, `host.notify(message, title=...)`, `host.schedule(action, ...)`, `host.plugin(name, args)`, `host.capture_screen()`, `host.web_search(q)`, `host.fetch_url(url)`, `host.screenshot(path)`):
    <codeact>
    info = host.sysinfo()
    print("Aktif RAM Kullanımı:", info.get("ram"))
@@ -3114,5 +3219,5 @@ Kullanıcı senden bilgisayarda tekil veya çok adımlı bir görev istediğinde
 
 2. **Doğrudan Yapılandırılmış Araç Çağrısı (`<tool_call>`):**
    <tool_call>{"name": "ARAÇ_ADI", "arguments": {"param1": "değer1"}}</tool_call>
-   Araçlar: `run_shell_command`, `get_real_system_telemetry`, `list_directory`, `read_file`, `write_file`, `edit_file`, `search_in_files`, `smart_workspace_search`, `clipboard_manager`, `system_notification`, `schedule_task`, `execute_python_code`, `manage_processes`, `launch_application`, `desktop_window_manager`, `mouse_control`, `keyboard_control`, `os_hardware_control`, `web_research`, `network_probe`, `kam_defense_tool`.
+   Araçlar: `run_shell_command`, `get_real_system_telemetry`, `list_directory`, `read_file`, `write_file`, `edit_file`, `search_in_files`, `smart_workspace_search`, `clipboard_manager`, `system_notification`, `schedule_task`, `capture_and_describe_screen`, `plugin:<ad>`, `execute_python_code`, `manage_processes`, `launch_application`, `desktop_window_manager`, `mouse_control`, `keyboard_control`, `os_hardware_control`, `web_research`, `network_probe`, `kam_defense_tool`.
 """
